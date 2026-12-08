@@ -263,7 +263,8 @@ async def _start():
 @app.get("/")
 async def index(request: Request):
     who(request)
-    return FileResponse("/app/index.html")
+    # no-cache: browsers must revalidate, otherwise a deploy is invisible until a hard refresh
+    return FileResponse("/app/index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/status")

@@ -84,8 +84,9 @@
   </div>
 </header>
 <div id="panes"><section class="pane" id="ov"><div id="tools"><button class="primary" onclick="openNew()">＋ 新建沙盒</button><span id="jobs" class="mute"></span></div><div id="maint"></div><main id="list"></main></section></div>
+<dialog id="dlg"></dialog>
 <script>
-const fmtB = b => { if (b == null) return "–"; const u=["B","KB","MB","GB","TB"]; let i=0; while (b>=1024 && i<u.length-1) { b/=1024; i++ } return (i?b.toFixed(1):b)+" "+u[i] };
+const fmtB = b => { if (b == null) return "–"; const u=["B","KB","MB","GB","TB"]; let i=0; while (b>=1024 && i<u.length-1) { b/=1024; i++ } return (i?b.toFixed(1):Math.round(b))+" "+u[i] };
 const fmtR = b => fmtB(b) + "/s";
 const ago = s => { if (!s) return "–"; const d=Math.floor((Date.now()-new Date(s))/1000); if (d<0) return "–";
   if (d<3600) return Math.floor(d/60)+" 分钟"; if (d<86400) return Math.floor(d/3600)+" 小时"; return Math.floor(d/86400)+" 天" };
@@ -527,6 +528,5 @@ window.addEventListener("hashchange", () => show(location.hash.slice(1)));
 load().then(() => show(location.hash.slice(1)));
 setInterval(load, 5000);
 </script>
-<dialog id="dlg"></dialog>
 </body>
 </html>
