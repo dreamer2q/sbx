@@ -1,0 +1,354 @@
+diff --git a/src/ScreenCapturer.m b/src/ScreenCapturer.m
+index e5cb4bf..21ac3b7 100644
+--- a/src/ScreenCapturer.m
++++ b/src/ScreenCapturer.m
+@@ -49,7 +49,9 @@
+         config.width = display.width;
+         config.height = display.height;
+         // set max frame rate to 60 FPS
+-        config.minimumFrameInterval = CMTimeMake(1, 60);
++        config.minimumFrameInterval = CMTimeMake(1, 30);
++        config.showsCursor = NO;  // sbx: cursor is rendered by the VNC client
++        config.queueDepth = 3;
+         config.pixelFormat = kCVPixelFormatType_32BGRA;
+ 
+         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:(display) excludingWindows:(@[])];
+diff --git a/src/mac.m b/src/mac.m
+index f178611..0e7f3e1 100644
+--- a/src/mac.m
++++ b/src/mac.m
+@@ -27,6 +27,7 @@
+  * 
+  */
+ 
++#import <Foundation/Foundation.h>
+ #include <Carbon/Carbon.h>
+ #include <ScreenCaptureKit/ScreenCaptureKit.h>
+ #include <rfb/rfb.h>
+@@ -53,6 +54,165 @@ void *backBuffer;
+ 
+ /* The multi-sceen display number chosen by the user */
+ int displayNumber = -1;
++/* sbx: resize support */
++extern CGDirectDisplayID displayID;
++static long vdSerial = -1;
++static long vdGid = -1;
++#include <libproc.h>
++static const char *vdSock = NULL;
++static size_t startW, startH;
++#include <sys/socket.h>
++#include <sys/un.h>
++
++static int sbxSetDesktopSize(int width, int height, int numScreens, struct rfbExtDesktopScreen *screens, rfbClientPtr cl)
++{
++    if (!vdSock) return rfbExtDesktopSize_ResizeProhibited;
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    struct sockaddr_un a = {0};
++    a.sun_family = AF_UNIX;
++    strlcpy(a.sun_path, vdSock, sizeof a.sun_path);
++    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a)) { if (fd >= 0) close(fd); return rfbExtDesktopSize_OutOfResources; }
++    char req[48], resp[96] = {0};
++    snprintf(req, sizeof req, "%d %d\n", width, height);
++    write(fd, req, strlen(req));
++    struct timeval tv = {3, 0};
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    read(fd, resp, sizeof resp - 1);
++    close(fd);
++    fprintf(stderr, "sbx: client asked %dx%d -> %s", width, height, resp[0] ? resp : "(no reply)\n");
++    /* sbx: the display changed size -> restart shortly (launchd KeepAlive) with the new geometry.
++       (CGDisplayRegisterReconfigurationCallback is not delivered reliably to this process.) */
++    if (strncmp(resp, "ok", 2) == 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
++            fprintf(stderr, "sbx: restarting for new size\n"); exit(0); });
++    return (strncmp(resp, "ok", 2) == 0 || strncmp(resp, "same", 4) == 0) ? rfbExtDesktopSize_Success : rfbExtDesktopSize_InvalidScreenLayout;
++}
++
++static void sbxReconfigured(CGDirectDisplayID d, CGDisplayChangeSummaryFlags flags, void *info)
++{
++    if (flags & kCGDisplayBeginConfigurationFlag) return;
++    if (d != displayID) return;
++    if (flags & kCGDisplayRemoveFlag) { fprintf(stderr, "sbx: display removed, exiting\n"); exit(0); }
++    if (CGDisplayPixelsWide(displayID) != startW || CGDisplayPixelsHigh(displayID) != startH) {
++        fprintf(stderr, "sbx: display now %zux%zu (was %zux%zu), restarting\n",
++                CGDisplayPixelsWide(displayID), CGDisplayPixelsHigh(displayID), startW, startH);
++        exit(0);
++    }
++}
++
++/* Fit every window that sits on our display to the display (minus the menu bar). */
++static BOOL sbxPidInGroup(pid_t pid)
++{
++    struct proc_bsdinfo bi;
++    if (vdGid < 0) return NO;
++    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != sizeof bi) return NO;
++    return bi.pbi_gid == (gid_t)vdGid || bi.pbi_rgid == (gid_t)vdGid || bi.pbi_svgid == (gid_t)vdGid;
++}
++
++/* Make this sandbox's app frontmost (called on input presses; throttled). */
++static void sbxFocus(void)
++{
++    static CFAbsoluteTime last = 0;
++    if (vdGid < 0) return;
++    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
++    if (now - last < 0.25) return;
++    last = now;
++
++    AXUIElementRef sys = AXUIElementCreateSystemWide();
++    CFTypeRef fa = NULL;
++    pid_t front = -1;
++    if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &fa) == kAXErrorSuccess && fa) {
++        AXUIElementGetPid((AXUIElementRef)fa, &front);
++        CFRelease(fa);
++    }
++    CFRelease(sys);
++    if (front > 0 && sbxPidInGroup(front)) return;   /* already ours */
++
++    /* find our group's process that owns a normal window on our display */
++    CGRect b = CGDisplayBounds(displayID);
++    pid_t target = -1;
++    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
++    if (list) {
++        for (CFIndex i = 0; i < CFArrayGetCount(list) && target < 0; i++) {
++            NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
++            if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
++            pid_t pid = [w[(id)kCGWindowOwnerPID] intValue];
++            CGRect r;
++            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
++            if (sbxPidInGroup(pid) && CGRectContainsPoint(b, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) target = pid;
++        }
++        CFRelease(list);
++    }
++    if (target < 0) return;
++
++    AXUIElementRef app = AXUIElementCreateApplication(target);
++    AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
++    CFArrayRef wins = NULL;
++    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&wins) == kAXErrorSuccess && wins) {
++        for (CFIndex i = 0; i < CFArrayGetCount(wins); i++) {
++            AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
++            CFTypeRef pv = NULL; CGPoint pos;
++            if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pv) != kAXErrorSuccess || !pv) continue;
++            AXValueGetValue(pv, kAXValueCGPointType, &pos); CFRelease(pv);
++            if (CGRectContainsPoint(b, CGPointMake(pos.x + 1, pos.y + 1))) {
++                AXUIElementPerformAction(win, kAXRaiseAction);
++                AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
++                break;
++            }
++        }
++        CFRelease(wins);
++    }
++    CFRelease(app);
++    usleep(60 * 1000);   /* let the activation land before the event that triggered it */
++    fprintf(stderr, "sbx: activated pid %d (front was %d)\n", target, front);
++}
++
++/* all=YES: fit every window on our display; all=NO: only pull back our group's windows that left it */
++static void sbxFitWindows(BOOL all)
++{
++    CGRect b = CGDisplayBounds(displayID);
++    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
++    if (!list) return;
++    NSMutableSet *pids = [NSMutableSet set];
++    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
++        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
++        if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
++        CGRect r;
++        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
++        BOOL on = CGRectContainsPoint(b, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
++        if ((all && on) || sbxPidInGroup([w[(id)kCGWindowOwnerPID] intValue])) [pids addObject:w[(id)kCGWindowOwnerPID]];
++    }
++    CFRelease(list);
++    for (NSNumber *pid in pids) {
++        AXUIElementRef app = AXUIElementCreateApplication([pid intValue]);
++        CFArrayRef wins = NULL;
++        if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&wins) == kAXErrorSuccess && wins) {
++            for (CFIndex i = 0; i < CFArrayGetCount(wins); i++) {
++                AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
++                CFTypeRef pv = NULL; CGPoint pos;
++                if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pv) != kAXErrorSuccess || !pv) continue;
++                AXValueGetValue(pv, kAXValueCGPointType, &pos); CFRelease(pv);
++                CFTypeRef sv = NULL; CGSize sz = {0, 0};
++                if (AXUIElementCopyAttributeValue(win, kAXSizeAttribute, &sv) == kAXErrorSuccess && sv) { AXValueGetValue(sv, kAXValueCGSizeType, &sz); CFRelease(sv); }
++                BOOL on = CGRectContainsPoint(b, CGPointMake(pos.x + sz.width / 2, pos.y + sz.height / 2));
++                if (all ? !on : on) continue;
++                if (!all && !sbxPidInGroup([pid intValue])) continue;
++                CGPoint np = b.origin;
++                AXValueRef v = AXValueCreate(kAXValueCGPointType, &np);
++                AXUIElementSetAttributeValue(win, kAXPositionAttribute, v); CFRelease(v);
++                /* the window server keeps windows below the menu bar: read back where it landed */
++                if (AXUIElementCopyAttributeValue(win, kAXPositionAttribute, &pv) == kAXErrorSuccess && pv) { AXValueGetValue(pv, kAXValueCGPointType, &np); CFRelease(pv); }
++                CGSize ns = CGSizeMake(b.size.width, CGRectGetMaxY(b) - np.y);
++                v = AXValueCreate(kAXValueCGSizeType, &ns);
++                AXUIElementSetAttributeValue(win, kAXSizeAttribute, v); CFRelease(v);
++                fprintf(stderr, "sbx: fitted window of pid %d to %.0fx%.0f\n", [pid intValue], ns.width, ns.height);
++            }
++            CFRelease(wins);
++        }
++        CFRelease(app);
++    }
++}
++
+ /* The corresponding multi-sceen display ID */
+ CGDirectDisplayID displayID;
+ 
+@@ -335,6 +495,7 @@ KbdAddEvent(rfbBool down, rfbKeySym keySym, struct _rfbClientRec* cl)
+     int specialKeyFound = 0;
+ 
+     undim();
++    if (down) sbxFocus();
+ 
+     /* look for special key */
+     for (i = 0; i < (sizeof(specialKeyMap) / sizeof(int)); i += 2) {
+@@ -394,6 +555,7 @@ PtrAddEvent(int buttonMask, int x, int y, rfbClientPtr cl)
+     CGEventRef mouseEvent = NULL;
+ 
+     undim();
++    if (buttonMask & 7) sbxFocus();
+ 
+     position.x = x + displayBounds.origin.x;
+     position.y = y + displayBounds.origin.y;
+@@ -519,6 +681,12 @@ ScreenInit(int argc, char**argv)
+       CGRect bounds = CGDisplayBounds(displays[i]);
+       printf("Found %s display %d at (%d,%d) and a resolution of %dx%d\n", (CGDisplayIsMain(displays[i]) ? "primary" : "secondary"), i, (int)bounds.origin.x, (int)bounds.origin.y, (int)bounds.size.width, (int)bounds.size.height);
+   }
++  if(vdSerial >= 0) {
++      displayNumber = -1;
++      for (uint32_t i = 0; i < displayCount; i++)
++          if (CGDisplaySerialNumber(displays[i]) == (uint32_t)vdSerial) displayNumber = (int)i;
++      if (displayNumber < 0) { fprintf(stderr, "No display with serial %ld\n", vdSerial); return FALSE; }
++  }
+   if(displayNumber < 0) {
+       printf("Using primary display as a default\n");
+       displayID = CGMainDisplayID();
+@@ -556,10 +724,22 @@ ScreenInit(int argc, char**argv)
+   /* front buffer */
+   rfbScreen->frameBuffer = frameBufferTwo;
+ 
+-  /* we already capture the cursor in the framebuffer */
+-  rfbScreen->cursor = NULL;
++  /* sbx: cursor is NOT in the framebuffer (showsCursor=NO); keep libvncserver's default
++     cursor so clients draw it locally with zero latency. */
+ 
+   rfbScreen->ptrAddEvent = PtrAddEvent;
++  rfbScreen->setDesktopSizeHook = sbxSetDesktopSize;
++  startW = CGDisplayPixelsWide(displayID);
++  startH = CGDisplayPixelsHigh(displayID);
++  CGDisplayRegisterReconfigurationCallback(sbxReconfigured, NULL);
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ sbxFitWindows(YES); });
++  {
++      static dispatch_source_t confine;
++      confine = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++      dispatch_source_set_timer(confine, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
++      dispatch_source_set_event_handler(confine, ^{ if (vdGid >= 0) sbxFitWindows(NO); });
++      dispatch_resume(confine);
++  }
+   rfbScreen->kbdAddEvent = KbdAddEvent;
+ 
+   ScreenCapturer *capturer = [[ScreenCapturer alloc] initWithDisplay: displayID
+@@ -574,12 +754,53 @@ ScreenInit(int argc, char**argv)
+           if(!pixelBuffer)
+               return;
+ 
++          const size_t W = CGDisplayPixelsWide(displayID), H = CGDisplayPixelsHigh(displayID);
+           CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+-
+-          memcpy(backBuffer,
+-                 CVPixelBufferGetBaseAddress(pixelBuffer),
+-                 CGDisplayPixelsWide(displayID) *  CGDisplayPixelsHigh(displayID) * 4);
+-
++          const size_t srcStride = CVPixelBufferGetBytesPerRow(pixelBuffer);
++          const size_t pw = CVPixelBufferGetWidth(pixelBuffer), ph = CVPixelBufferGetHeight(pixelBuffer);
++          const unsigned char *srcBase = CVPixelBufferGetBaseAddress(pixelBuffer);
++          if (pw != W || ph != H || !srcBase) {
++              CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
++              /* sbx: capture size disagrees with our framebuffer (display was still reconfiguring
++                 when we started) -> restart and pick up the settled geometry */
++              if (srcBase) { fprintf(stderr, "sbx: capture %zux%zu != framebuffer %zux%zu, restarting\n", pw, ph, W, H); exit(0); }
++              return;
++          }
++          /* sbx: compare against the frame clients currently see, in 32x32 tiles; copy only
++             changed tiles into BOTH buffers so the double-buffer swap never resurrects stale pixels. */
++          enum { T = 32 };
++          const size_t tilesX = (W + T - 1) / T, tilesY = (H + T - 1) / T;
++          static unsigned char *dirty = NULL; static size_t dirtyN = 0;
++          if (dirtyN < tilesX * tilesY) { free(dirty); dirtyN = tilesX * tilesY; dirty = malloc(dirtyN); }
++          memset(dirty, 0, tilesX * tilesY);
++          const unsigned char *front = (const unsigned char *)rfbScreen->frameBuffer;
++          int anyDirty = 0;
++          for (size_t y = 0; y < H; y++) {
++              const unsigned char *srow = srcBase + y * srcStride;
++              const unsigned char *frow = front + y * W * 4;
++              unsigned char *drow = dirty + (y / T) * tilesX;
++              for (size_t tx = 0; tx < tilesX; tx++) {
++                  if (drow[tx]) continue;
++                  size_t x0 = tx * T, n = (x0 + T <= W ? T : W - x0) * 4;
++                  if (memcmp(srow + x0 * 4, frow + x0 * 4, n)) { drow[tx] = 1; anyDirty = 1; }
++              }
++          }
++          if (!anyDirty) {
++              CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
++              return;
++          }
++          for (size_t y = 0; y < H; y++) {
++              const unsigned char *srow = srcBase + y * srcStride;
++              unsigned char *brow = (unsigned char *)backBuffer + y * W * 4;
++              const unsigned char *drow = dirty + (y / T) * tilesX;
++              /* back buffer = front buffer + changed tiles */
++              memcpy(brow, front + y * W * 4, W * 4);
++              for (size_t tx = 0; tx < tilesX; tx++) {
++                  if (!drow[tx]) continue;
++                  size_t x0 = tx * T, n = (x0 + T <= W ? T : W - x0) * 4;
++                  memcpy(brow + x0 * 4, srow + x0 * 4, n);
++              }
++          }
+           CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+ 
+           /* Lock out client reads. */
+@@ -603,7 +824,20 @@ ScreenInit(int argc, char**argv)
+             ScreenCaptureKit does not have something like CGDisplayStreamUpdateGetRects(),
+             so mark the whole framebuffer.
+            */
+-          rfbMarkRectAsModified(rfbScreen, 0, 0, CGDisplayPixelsWide(displayID), CGDisplayPixelsHigh(displayID));
++          /* sbx: mark only changed tiles (row-merged runs) */
++          {
++              for (size_t ty = 0; ty < tilesY; ty++) {
++                  for (size_t tx = 0; tx < tilesX; ) {
++                      if (!dirty[ty * tilesX + tx]) { tx++; continue; }
++                      size_t run = tx;
++                      while (run < tilesX && dirty[ty * tilesX + run]) run++;
++                      int x1 = (int)(tx * T), y1 = (int)(ty * T);
++                      int x2 = (int)(run * T < W ? run * T : W), y2 = (int)((ty + 1) * T < H ? (ty + 1) * T : H);
++                      rfbMarkRectAsModified(rfbScreen, x1, y1, x2, y2);
++                      tx = run;
++                  }
++              }
++          }
+ 
+           /* Swapping framebuffers finished, reenable client reads. */
+           iterator=rfbGetClientIterator(rfbScreen);
+@@ -648,6 +882,12 @@ int main(int argc,char *argv[])
+   for(i=argc-1;i>0;i--)
+     if(strcmp(argv[i],"-viewonly")==0) {
+       viewOnly=TRUE;
++    } else if(strcmp(argv[i],"-vdserial")==0 && i+1 < argc) {
++	vdSerial = atol(argv[i+1]);
++    } else if(strcmp(argv[i],"-vdgid")==0 && i+1 < argc) {
++	vdGid = atol(argv[i+1]);
++    } else if(strcmp(argv[i],"-vdsock")==0 && i+1 < argc) {
++	vdSock = argv[i+1];
+     } else if(strcmp(argv[i],"-display")==0) {
+ 	displayNumber = atoi(argv[i+1]);
+     } else if(strcmp(argv[i],"-h") == 0 || strcmp(argv[i],"--help") == 0)  {
+@@ -681,10 +921,8 @@ int main(int argc,char *argv[])
+   /*
+      The VNC machinery is in the background now and framebuffer updating happens on another thread as well.
+   */
+-  while(1) {
+-      /* Nothing left to do on the main thread. */
+-      sleep(1);
+-  }
++  /* sbx: run the main run loop so display-reconfiguration callbacks and main-queue blocks fire */
++  CFRunLoopRun();
+ 
+   dimmingShutdown();
+ 

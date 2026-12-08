@@ -1,0 +1,369 @@
+#!/usr/bin/python3 -I
+"""sbx-macd: root helper that builds / tears down macOS-native browser sandboxes (LaunchDaemon local.sbx-macd).
+
+Listens on 127.0.0.1:19900 (the sbx manager container reaches it via host.docker.internal) and
+requires `Authorization: Bearer <token>` (token in /usr/local/sbx/etc/macd_token, copy readable by
+the manager in ~/browser-sandbox/secrets/macd_token).
+
+A sandbox occupies one of 3 fixed slots; everything numeric is derived from the slot, so callers
+cannot point a sandbox at arbitrary ports or groups:
+    slot k: group sbxg<k> (gid 720+k) · sing-box 127.0.0.1:18100+k · clash_api 19100+k
+            VNC 5910+k · noVNC 6910+k · CDP 9340+k · virtual display serial 23311+k
+Units per sandbox <n>:
+    LaunchDaemons  local.sbx-mac-<n>-proxy  (sing-box as sbxgw)
+                   local.sbx-mac-<n>-chrome (Chrome as the desktop user with primary group sbxg<k>, via sbx-runas)
+    LaunchAgents   local.sbx-mac-<n>-display / -vnc / -novnc   (the desktop user's GUI session, gui/<uid>)
+pf rules for all 3 slots are static (/etc/pf.anchors/sbx-browser); sbx-runas refuses to start
+Chrome unless they are loaded.
+
+POST /apply   {name, slot, tz, width, height, profile?, chrome?: true, cdp?: true}
+POST /remove  {name, slot, profile?, archive?: true}
+POST /restart {name, unit: chrome|proxy|display|vnc|novnc}
+GET  /status
+"""
+import hmac
+import json
+import os
+import plistlib
+import pwd
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LISTEN = ("127.0.0.1", 19900)
+CONF = json.load(open("/usr/local/sbx/etc/sbx.conf"))   # {"user", "gw_host", "gw_port", "root"?}
+ETC = "/usr/local/sbx/etc"
+TOKEN = open(f"{ETC}/macd_token").read().strip()
+DESK = pwd.getpwnam(CONF["user"])   # desktop user who owns the GUI session
+UID = DESK.pw_uid
+HOME = DESK.pw_dir
+ROOT = CONF.get("root") or f"{HOME}/browser-sandbox"
+MACDIR = f"{ROOT}/mac"
+SEC = f"{ROOT}/secrets"
+AGENTS = f"{HOME}/Library/LaunchAgents"
+DAEMONS = "/Library/LaunchDaemons"
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+NAME_RE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
+PROFILE_RE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
+TZ_RE = re.compile(r"^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$")
+LOCK = threading.Lock()
+LOG = "/var/log/sbx-macd.log"
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%F %T')} {msg}\n")
+
+
+class Bad(Exception):
+    pass
+
+
+def run(*cmd, check=False):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if check and r.returncode:
+        raise Bad(f"{' '.join(cmd[:3])}: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r
+
+
+def slot_info(k):
+    if k not in (1, 2, 3):
+        raise Bad("slot must be 1..3")
+    return {"gid": 720 + k, "group": f"sbxg{k}", "proxy": 18100 + k, "api": 19100 + k, "vnc": 5910 + k,
+            "ws": 6910 + k, "cdp": 9340 + k, "serial": 23311 + k}
+
+
+def labels(n):
+    return {"proxy": ("system", f"local.sbx-mac-{n}-proxy", f"{DAEMONS}/local.sbx-mac-{n}-proxy.plist"),
+            "chrome": ("system", f"local.sbx-mac-{n}-chrome", f"{DAEMONS}/local.sbx-mac-{n}-chrome.plist"),
+            "display": (f"gui/{UID}", f"local.sbx-mac-{n}-display", f"{AGENTS}/local.sbx-mac-{n}-display.plist"),
+            "vnc": (f"gui/{UID}", f"local.sbx-mac-{n}-vnc", f"{AGENTS}/local.sbx-mac-{n}-vnc.plist"),
+            "novnc": (f"gui/{UID}", f"local.sbx-mac-{n}-novnc", f"{AGENTS}/local.sbx-mac-{n}-novnc.plist")}
+
+
+def loaded(domain, label):
+    return run("/bin/launchctl", "print", f"{domain}/{label}").returncode == 0
+
+
+def unit_state(domain, label):
+    r = run("/bin/launchctl", "print", f"{domain}/{label}")
+    if r.returncode:
+        return {"loaded": False}
+    pid = re.search(r"^\s*pid = (\d+)", r.stdout, re.M)
+    st = re.search(r"^\s*state = (\S+)", r.stdout, re.M)
+    ex = re.search(r"last exit code = (.+)", r.stdout)
+    return {"loaded": True, "state": st.group(1) if st else None, "pid": int(pid.group(1)) if pid else None,
+            "last_exit": ex.group(1).strip() if ex else None}
+
+
+def install_unit(domain, label, path, plist, owner_user):
+    """Write plist; (re)load the job if new or changed."""
+    data = plistlib.dumps(plist)
+    old = open(path, "rb").read() if os.path.exists(path) else None
+    if old == data and loaded(domain, label):
+        return "unchanged"
+    if loaded(domain, label):
+        run("/bin/launchctl", "bootout", f"{domain}/{label}")
+        for _ in range(20):
+            if not loaded(domain, label):
+                break
+            time.sleep(0.25)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o644)
+    if owner_user:
+        os.chown(path, UID, DESK.pw_gid)
+    for attempt in range(5):
+        r = run("/bin/launchctl", "bootstrap", domain, path)
+        if r.returncode == 0:
+            return "loaded"
+        time.sleep(0.5)
+    raise Bad(f"bootstrap {label}: {(r.stderr or r.stdout).strip()[-200:]}")
+
+
+def remove_unit(domain, label, path):
+    if loaded(domain, label):
+        run("/bin/launchctl", "bootout", f"{domain}/{label}")
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def ensure_group(name, gid):
+    r = run("/usr/bin/dscl", ".", "-read", f"/Groups/{name}", "PrimaryGroupID")
+    if r.returncode == 0:
+        if f"PrimaryGroupID: {gid}" not in r.stdout:
+            raise Bad(f"group {name} exists with another gid")
+        return
+    run("/usr/bin/dscl", ".", "-create", f"/Groups/{name}", check=True)
+    run("/usr/bin/dscl", ".", "-create", f"/Groups/{name}", "PrimaryGroupID", str(gid), check=True)
+    run("/usr/bin/dscl", ".", "-create", f"/Groups/{name}", "RealName", f"browser sandbox slot {gid - 720}", check=True)
+    log(f"created group {name} ({gid})")
+
+
+def write_singbox(n, s):
+    path = f"{ETC}/mac-{n}.json"
+    secf = f"{SEC}/mac_singbox_api_{n}"
+    if os.path.exists(secf):
+        api_secret = open(secf).read().strip()
+    else:
+        api_secret = secrets.token_hex(16)
+        with open(secf, "w") as f:
+            f.write(api_secret + "\n")
+        os.chown(secf, UID, DESK.pw_gid)
+        os.chmod(secf, 0o600)
+    gw_pass = open(f"{SEC}/gw_pass").read().strip()
+    cfg = {"log": {"level": "warn", "timestamp": True},
+           "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": s["proxy"]}],
+           "outbounds": [{"type": "socks", "tag": "proxy", "server": CONF["gw_host"], "server_port": int(CONF.get("gw_port", 17890)), "version": "5",
+                          "username": n, "password": gw_pass}],
+           "route": {"rules": [{"network": "udp", "action": "reject"}], "final": "proxy"},
+           "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{s['api']}", "secret": api_secret}}}
+    body = json.dumps(cfg, indent=2)
+    if not (os.path.exists(path) and open(path).read() == body):
+        if os.path.exists(path):
+            os.chmod(path, 0o600)
+        with open(path, "w") as f:
+            f.write(body)
+    gw = pwd.getpwnam("sbxgw")
+    os.chown(path, gw.pw_uid, gw.pw_gid)
+    os.chmod(path, 0o400)
+    return path
+
+
+def wait_port(port, secs=10):
+    import socket
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def apply(req):
+    n = req.get("name", "")
+    if not NAME_RE.match(n):
+        raise Bad("bad name")
+    s = slot_info(int(req.get("slot", 0)))
+    tz = req.get("tz") or "America/Los_Angeles"
+    if not TZ_RE.match(tz) or not os.path.exists(f"/usr/share/zoneinfo/{tz}"):
+        raise Bad("bad tz")
+    w, h = int(req.get("width", 1440)), int(req.get("height", 900))
+    if not (640 <= w <= 2560 and 480 <= h <= 2560):
+        raise Bad("bad size")
+    prof = req.get("profile") or n
+    if not PROFILE_RE.match(prof):
+        raise Bad("bad profile")
+    profile = f"{MACDIR}/{prof}"
+    want_chrome = bool(req.get("chrome", True))
+    want_cdp = bool(req.get("cdp", True))   # DevTools on 127.0.0.1:9340+k (pf lets it answer loopback only)
+    L = labels(n)
+    done = {}
+
+    ensure_group(s["group"], s["gid"])
+    # pf must cover this slot before anything of it runs
+    why = run("/usr/local/sbx/sbx-pf-guard").returncode
+    chk = run("/usr/bin/python3", "-I", "-c", f"import sys; sys.path.insert(0,'/usr/local/sbx'); import sbxpf; print(sbxpf.check({s['gid']}) or 'ok')")
+    if chk.stdout.strip() != "ok":
+        raise Bad(f"pf not protecting gid {s['gid']}: {chk.stdout.strip()} (guard rc={why})")
+
+    os.makedirs(profile, exist_ok=True)
+    os.chown(profile, UID, DESK.pw_gid)
+    os.chmod(profile, 0o700)
+    os.makedirs(f"{MACDIR}/run", exist_ok=True)
+    os.chown(f"{MACDIR}/run", UID, DESK.pw_gid)
+    os.chmod(f"{MACDIR}/run", 0o700)
+
+    cfg = write_singbox(n, s)
+    plog = f"/var/log/sbx-mac-{n}-proxy.log"   # launchd opens it as sbxgw, who cannot create files in /var/log
+    if not os.path.exists(plog):
+        open(plog, "a").close()
+    gw = pwd.getpwnam("sbxgw")
+    os.chown(plog, gw.pw_uid, gw.pw_gid)
+    d, lab, p = L["proxy"]
+    done["proxy"] = install_unit(d, lab, p, {
+        "Label": lab, "UserName": "sbxgw", "ProgramArguments": ["/usr/local/sbx/sing-box", "run", "-c", cfg],
+        "RunAtLoad": True, "KeepAlive": True, "StandardErrorPath": f"/var/log/sbx-mac-{n}-proxy.log"}, False)
+    if not wait_port(s["proxy"]):
+        raise Bad("sing-box did not come up")
+
+    sock = f"{MACDIR}/run/{n}.sock"
+    d, lab, p = L["display"]
+    done["display"] = install_unit(d, lab, p, {
+        "Label": lab, "ProgramArguments": [f"{MACDIR}/bin/sbx-vdisplay", f"{n}-display", str(w), str(h), "1", str(s["serial"]), sock],
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 2,
+        "StandardOutPath": f"/tmp/sbx-mac-{n}-display.log", "StandardErrorPath": f"/tmp/sbx-mac-{n}-display.log"}, True)
+    for _ in range(20):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.25)
+
+    d, lab, p = L["vnc"]
+    done["vnc"] = install_unit(d, lab, p, {
+        "Label": lab, "ProgramArguments": ["/Applications/macVNC.app/Contents/MacOS/macVNC", "-vdserial", str(s["serial"]),
+                                           "-vdsock", sock, "-vdgid", str(s["gid"]), "-rfbport", str(s["vnc"]), "-listen", "127.0.0.1"],
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 1,
+        "StandardOutPath": f"/tmp/sbx-mac-{n}-vnc.log", "StandardErrorPath": f"/tmp/sbx-mac-{n}-vnc.log"}, True)
+
+    d, lab, p = L["novnc"]
+    done["novnc"] = install_unit(d, lab, p, {
+        "Label": lab, "ProgramArguments": [f"{MACDIR}/venv/bin/websockify", "--web", f"{MACDIR}/src/noVNC",
+                                           f"127.0.0.1:{s['ws']}", f"127.0.0.1:{s['vnc']}"],
+        "RunAtLoad": True, "KeepAlive": True,
+        "StandardOutPath": f"/tmp/sbx-mac-{n}-novnc.log", "StandardErrorPath": f"/tmp/sbx-mac-{n}-novnc.log"}, True)
+
+    d, lab, p = L["chrome"]
+    if want_chrome:
+        done["chrome"] = install_unit(d, lab, p, {
+            "Label": lab,
+            "ProgramArguments": ["/bin/launchctl", "asuser", str(UID), "/usr/local/sbx/sbx-runas", str(s["gid"]),
+                                 "/usr/bin/env", f"TZ={tz}", CHROME, f"--user-data-dir={profile}",
+                                 f"--proxy-server=socks5://127.0.0.1:{s['proxy']}",
+                                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
+                                 "--no-first-run", "--no-default-browser-check", "--restore-last-session"]
+                                + ([f"--remote-debugging-port={s['cdp']}"] if want_cdp else []),
+            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,
+            "StandardOutPath": f"/var/log/sbx-mac-{n}-chrome.log", "StandardErrorPath": f"/var/log/sbx-mac-{n}-chrome.log"}, False)
+    else:
+        remove_unit(d, lab, p)
+        done["chrome"] = "off"
+    log(f"apply {n} slot={s['gid'] - 720} tz={tz} {w}x{h} profile={prof} cdp={want_cdp}: {done}")
+    return {"ok": True, "units": done, "slot": s}
+
+
+def remove(req):
+    n = req.get("name", "")
+    if not NAME_RE.match(n):
+        raise Bad("bad name")
+    for unit in ("chrome", "novnc", "vnc", "display", "proxy"):
+        remove_unit(*labels(n)[unit])
+    for f in (f"{ETC}/mac-{n}.json", f"{SEC}/mac_singbox_api_{n}", f"{MACDIR}/run/{n}.sock"):
+        if os.path.exists(f):
+            os.remove(f)
+    prof = req.get("profile") or n
+    out = {"ok": True, "profile": None}
+    if PROFILE_RE.match(prof) and os.path.isdir(f"{MACDIR}/{prof}"):
+        if req.get("archive", True):
+            dst = f"{ROOT}/archive/mac-{n}-{time.strftime('%Y%m%d-%H%M%S')}"
+            os.makedirs(f"{ROOT}/archive", exist_ok=True)
+            shutil.move(f"{MACDIR}/{prof}", dst)
+            out["profile"] = dst
+        else:
+            shutil.rmtree(f"{MACDIR}/{prof}")
+            out["profile"] = "deleted"
+    log(f"remove {n}: {out}")
+    return out
+
+
+def restart(req):
+    n, unit = req.get("name", ""), req.get("unit", "chrome")
+    if not NAME_RE.match(n) or unit not in labels(n):
+        raise Bad("bad name/unit")
+    d, lab, _ = labels(n)[unit]
+    r = run("/bin/launchctl", "kickstart", "-k", f"{d}/{lab}")
+    if r.returncode:
+        raise Bad(f"kickstart: {(r.stderr or r.stdout).strip()[-200:]}")
+    return {"ok": True}
+
+
+def status():
+    out = {}
+    for f in sorted(os.listdir(DAEMONS)) + sorted(os.listdir(AGENTS)):
+        m = re.match(r"^local\.sbx-mac-([a-z0-9]+)-(proxy|chrome|display|vnc|novnc)\.plist$", f)
+        if m:
+            d, lab, _ = labels(m.group(1))[m.group(2)]
+            out.setdefault(m.group(1), {})[m.group(2)] = unit_state(d, lab)
+    return {"ok": True, "sandboxes": out}
+
+
+class H(BaseHTTPRequestHandler):
+    def _auth(self):
+        a = self.headers.get("Authorization", "")
+        return a.startswith("Bearer ") and hmac.compare_digest(a[7:].strip(), TOKEN)
+
+    def _send(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if not self._auth():
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        if self.path == "/status":
+            return self._send(200, status())
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        if not self._auth():
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        fn = {"/apply": apply, "/remove": remove, "/restart": restart}.get(self.path)
+        if not fn:
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            with LOCK:
+                self._send(200, fn(req))
+        except Bad as e:
+            log(f"{self.path} failed: {e}")
+            self._send(400, {"ok": False, "error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            log(f"{self.path} crashed: {e!r}")
+            self._send(500, {"ok": False, "error": repr(e)})
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        raise SystemExit("root only")
+    ThreadingHTTPServer(LISTEN, H).serve_forever()

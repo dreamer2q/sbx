@@ -1,0 +1,17 @@
+# runtime state and secrets never belong in the repo
+.env
+*.env
+!*.env.example
+secrets/
+sandboxes.json
+!examples/sandboxes.json
+manager/sandboxes/
+archive/
+exports/
+maint/*.log
+maint/status.json
+*.bak*
+__pycache__/
+*.pyc
+.DS_Store
+.sbx-private

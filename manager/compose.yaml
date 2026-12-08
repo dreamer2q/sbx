@@ -1,0 +1,27 @@
+name: sbx-manager
+services:
+  gateway:
+    image: caddy:2
+    container_name: sbx-gateway
+    ports:
+      - "0.0.0.0:13000:80"
+    environment:
+      GATE_KEY: ${GATE_KEY}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./sandboxes:/etc/caddy/sandboxes:ro
+    restart: unless-stopped
+  manager:
+    build: ./app
+    container_name: sbx-manager
+    environment:
+      SBX_ROOT: ${SBX_ROOT}
+      SBX_ROUTER: ${SBX_ROUTER}
+      SBX_GW_HOST: ${SBX_GW_HOST}
+      SBX_GW_PORT: ${SBX_GW_PORT:-17890}
+      SBX_DESKTOP_USER: ${SBX_DESKTOP_USER:-sbx}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # same absolute path as on the host: `docker compose` run in here must resolve ./config to host paths
+      - ${SBX_ROOT}:${SBX_ROOT}
+    restart: unless-stopped

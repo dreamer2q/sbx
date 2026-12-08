@@ -1,0 +1,42 @@
+name: __NAME__
+services:
+  gw:
+    image: ghcr.io/sagernet/sing-box:latest
+    container_name: __NAME__-gw
+    entrypoint: ["/bin/sh", "/etc/sing-box/start.sh"]   # nft kill switch, then sing-box
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    volumes:
+      - ./sing-box.json:/etc/sing-box/config.json:ro
+      - ./killswitch.nft:/etc/sing-box/killswitch.nft:ro
+      - ./start.sh:/etc/sing-box/start.sh:ro
+    ports:
+      - "127.0.0.1:__PORT__:3001"   # desktop: only via sbx gateway (host.docker.internal)
+    network_mode: bridge        # default bridge: no Docker embedded DNS (127.0.0.11) that would bypass the tunnel
+    dns: ["1.1.1.1"]           # plain DNS -> TUN -> hijacked -> resolved via proxy
+    restart: unless-stopped
+
+  browser:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: __NAME__-browser
+    network_mode: "service:gw"   # all traffic goes through gw; gw down = no network
+    depends_on: [gw]
+    shm_size: "1gb"
+    security_opt: ["seccomp:unconfined"]
+    environment:
+      PUID: "501"
+      PGID: "20"
+      TZ: __TZ__
+      LC_ALL: en_US.UTF-8
+      LANG: en_US.UTF-8
+      TITLE: __NAME__
+      SUBFOLDER: /__NAME__/
+      CUSTOM_USER: ${KASM_USER}
+      PASSWORD: ${KASM_PASS}
+      CHROME_CLI: "--lang=en-US"
+    volumes:
+      - ./config:/config
+    restart: unless-stopped

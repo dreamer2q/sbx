@@ -1,0 +1,16 @@
+# Browser sandboxes on macOS (3 fixed slots). Each Chrome runs as the desktop user (so its windows show on the desktop)
+# but with its own primary group sbxg<k>; pf matches the socket group.
+#   slot k: group sbxg<k> may ONLY reach its own sing-box 127.0.0.1:18100+k;
+#           its DevTools (CDP) port 127.0.0.1:9340+k may only answer loopback clients.
+# sing-box (user sbxgw) may ONLY reach the Clash region gateway.
+browsers = "{ sbxg1 sbxg2 sbxg3 }"
+pass  out quick on lo0 proto tcp from any to 127.0.0.1 port 18101 group sbxg1 keep state
+pass  out quick on lo0 proto tcp from any to 127.0.0.1 port 18102 group sbxg2 keep state
+pass  out quick on lo0 proto tcp from any to 127.0.0.1 port 18103 group sbxg3 keep state
+pass  out quick on lo0 proto tcp from 127.0.0.1 port 9341 to 127.0.0.1 group sbxg1 flags any no state
+pass  out quick on lo0 proto tcp from 127.0.0.1 port 9342 to 127.0.0.1 group sbxg2 flags any no state
+pass  out quick on lo0 proto tcp from 127.0.0.1 port 9343 to 127.0.0.1 group sbxg3 flags any no state
+pass  out quick on lo0 all user sbxgw flags any no state
+block drop out quick log proto { tcp udp } group $browsers
+pass  out quick proto tcp from any to __GW_HOST__ port __GW_PORT__ user sbxgw keep state
+block drop out quick log proto { tcp udp } user sbxgw

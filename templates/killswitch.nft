@@ -1,0 +1,13 @@
+# Only the TUN (-> sing-box -> proxy) may reach the internet.
+# eth0 may only talk to private ranges: the Clash gateway on the LAN and noVNC replies.
+table inet gsbx_killswitch
+delete table inet gsbx_killswitch
+table inet gsbx_killswitch {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    oifname "tun0" accept
+    oifname "eth0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } accept
+    oifname "eth0" counter drop
+  }
+}

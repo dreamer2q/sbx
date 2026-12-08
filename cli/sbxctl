@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""sbxctl — command-line client for the sandbox manager HTTP API (port 13000 on the sandbox host).
+
+  sbxctl ls                                   sandboxes, state, exit, expiry
+  sbxctl nodes [KEYWORD]                      nodes, latency, whether a new sandbox may use them
+  sbxctl new [NAME] [--node KW|auto[:KW]] [--note T] [--ttl MIN] [--export-on-expire]
+               [--cookies FILE] [--allow-shared]
+  sbxctl rm NAME --yes [--no-archive] [--export]
+  sbxctl ttl NAME MIN [--extend] | ttl NAME off
+  sbxctl cookies export NAME [--format json|playwright|netscape|header] [--domain D] [-o FILE]
+  sbxctl cookies import NAME FILE [--replace-domains]
+  sbxctl check|restart|stop|start NAME
+  sbxctl sync                                 re-push the registry to Clash
+
+Token: ~/.config/sbxctl/token (or $SBX_TOKEN). Endpoint: $SBX_API (default http://127.0.0.1:13000). Links: $SBX_PUBLIC_URL (default: $SBX_API).
+"""
+import argparse, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+API = os.environ.get("SBX_API", "http://127.0.0.1:13000").rstrip("/")
+PUBLIC = os.environ.get("SBX_PUBLIC_URL", API).rstrip("/")
+TOKEN = os.environ.get("SBX_TOKEN") or (Path.home() / ".config/sbxctl/token").read_text().strip()
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # LAN: never via http(s)_proxy
+
+
+def call(method, path, body=None, raw=None, want_text=False, timeout=180):
+    data = raw.encode() if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(API + path, data=data, method=method, headers={
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "text/plain" if raw is not None else "application/json"})
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            t = r.read().decode()
+    except urllib.error.HTTPError as e:
+        t = e.read().decode()
+        try:
+            t = json.loads(t).get("detail", t)
+        except ValueError:
+            pass
+        sys.exit(f"✗ {e.code}: {t}")
+    return t if want_text else json.loads(t)
+
+
+def follow(jid):
+    seen = 0
+    while True:
+        j = call("GET", f"/api/jobs/{jid}")
+        for line in j["log"][seen:]:
+            print("  " + line)
+        seen = len(j["log"])
+        if j["state"] != "running":
+            if j["state"] != "ok":
+                sys.exit(f"✗ {j.get('error')}")
+            return j.get("result")
+        time.sleep(1.5)
+
+
+def left(ts):
+    d = int(ts - time.time())
+    return "expiring" if d <= 0 else f"{d // 3600}h{d % 3600 // 60:02d}m"
+
+
+def cmd_ls(_):
+    st = call("GET", "/api/status")
+    for s in st["sandboxes"]:
+        if s.get("kind") == "mac":
+            run = bool(s.get("units")) and all(v == "running" for v in s["units"].values())
+            node = f"[mac{s.get('slot')}] " + (s.get("node") or "")
+        else:
+            run = (s.get("gw") or {}).get("status") == "running" and (s.get("browser") or {}).get("status") == "running"
+            node = s.get("pinned_node") or ""
+        ex = s.get("exit") or {}
+        print(f"{'●' if run else '○'} {s['name']:<9} {node:<18} {ex.get('ip') or '-':<16}"
+              f"{'ok ' if ex.get('ok') else 'BAD'} {s.get('tz') or '':<20}"
+              f"{('⏱ ' + left(s['expires_at'])) if s.get('expires_at') else '':<10} {s.get('note') or ''}")
+    for j in st.get("jobs", []):
+        print(f"  running job {j['id']}: {j['kind']} {j['target']}")
+
+
+def cmd_nodes(a):
+    for n in call("GET", "/api/nodes"):
+        if a.keyword and a.keyword not in n["name"]:
+            continue
+        d = f"{n['delay']} ms" if n["delay"] else "–"
+        print(f"{'+' if n['usable'] else ' '} {n['name']:<24} {d:>8}  {n['why'] or ''}")
+
+
+def cmd_new(a):
+    if a.mac:
+        w, h = (int(x) for x in a.size.lower().split("x"))
+        spec = {"kind": "mac", "name": a.name, "node": a.node, "note": a.note, "width": w, "height": h,
+                "cdp": not a.no_cdp, "allow_shared": a.allow_shared}
+        r = follow(call("POST", "/api/sandboxes", spec)["job"])
+        print(f"✓ {r['name']} (macOS, slot {r['slot']}) ready: {PUBLIC}/#{r['name']}  exit {r['expected_ip']} ({r['tz']})"
+              + ("" if a.no_cdp else f"\n  CDP: {API}/api/cdp/{r['name']}  (Authorization: Bearer <token>)"))
+        return
+    spec = {"name": a.name, "node": a.node, "note": a.note, "ttl_minutes": a.ttl,
+            "export_on_expire": a.export_on_expire, "allow_shared": a.allow_shared,
+            "cookies": Path(a.cookies).read_text() if a.cookies else None}
+    r = follow(call("POST", "/api/sandboxes", spec)["job"])
+    print(f"✓ {r['name']} ready: {PUBLIC}{r['url']}  exit {r['ip']} ({r['node']}, {r['tz']})"
+          + (f", expires in {left(r['expires_at'])}" if r.get("expires_at") else ""))
+
+
+def cmd_rm(a):
+    if not a.yes:
+        sys.exit(f"refusing without --yes (stops {a.name}, deletes its Clash user"
+                 f"{'' if a.no_archive else ', archives its browser profile'})")
+    q = urllib.parse.urlencode({"archive": str(not a.no_archive).lower(), "export_cookies": str(a.export).lower()})
+    r = follow(call("DELETE", f"/api/sandboxes/{a.name}?{q}")["job"])
+    print(f"✓ {a.name} removed", r or "")
+
+
+def cmd_ttl(a):
+    body = {"minutes": None} if a.minutes == "off" else {"minutes": int(a.minutes), "extend": a.extend}
+    r = call("POST", f"/api/sbx/{a.name}/ttl", body)
+    print("✓", f"expires in {left(r['expires_at'])}" if r.get("expires_at") else "no expiry")
+
+
+def cmd_cookies(a):
+    if a.op == "export":
+        q = urllib.parse.urlencode({"format": a.format, "domain": a.domain or ""})
+        body = call("GET", f"/api/sbx/{a.name}/cookies?{q}", want_text=True)
+        if a.output:
+            Path(a.output).write_text(body)
+            os.chmod(a.output, 0o600)
+            print(f"✓ written {a.output} (contains login sessions; keep it private)", file=sys.stderr)
+        else:
+            sys.stdout.write(body)
+    else:
+        if not a.file:
+            sys.exit("usage: sbxctl cookies import NAME FILE")
+        q = urllib.parse.urlencode({"replace_domains": str(a.replace_domains).lower()})
+        r = call("POST", f"/api/sbx/{a.name}/cookies?{q}", raw=Path(a.file).read_text())
+        print(f"  {r['cookies']} cookies parsed")
+        print("✓", follow(r["job"]))
+
+
+def cmd_action(a):
+    r = call("POST", f"/api/sbx/{a.name}/{a.action}", timeout=300)
+    print(json.dumps(r, ensure_ascii=False, indent=1))
+    sys.exit(0 if r.get("all_pass", r.get("ok")) else 1)
+
+
+def cmd_sync(_):
+    print(json.dumps(follow(call("POST", "/api/sync")["job"]), ensure_ascii=False))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="sbxctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    s.add_parser("ls").set_defaults(f=cmd_ls)
+    n = s.add_parser("nodes"); n.add_argument("keyword", nargs="?"); n.set_defaults(f=cmd_nodes)
+    n = s.add_parser("new"); n.add_argument("name", nargs="?"); n.add_argument("--node", default="auto:美国")
+    n.add_argument("--note"); n.add_argument("--ttl", type=int, help="minutes until auto-destroy")
+    n.add_argument("--export-on-expire", action="store_true"); n.add_argument("--cookies")
+    n.add_argument("--allow-shared", action="store_true")
+    n.add_argument("--mac", action="store_true", help="macOS-native Chrome sandbox (max 3)")
+    n.add_argument("--size", default="1440x900", help="--mac initial resolution, e.g. 900x1400")
+    n.add_argument("--no-cdp", action="store_true", help="--mac: start with CDP off"); n.set_defaults(f=cmd_new)
+    n = s.add_parser("rm"); n.add_argument("name"); n.add_argument("--yes", action="store_true")
+    n.add_argument("--no-archive", action="store_true"); n.add_argument("--export", action="store_true"); n.set_defaults(f=cmd_rm)
+    n = s.add_parser("ttl"); n.add_argument("name"); n.add_argument("minutes"); n.add_argument("--extend", action="store_true")
+    n.set_defaults(f=cmd_ttl)
+    n = s.add_parser("cookies"); n.add_argument("op", choices=["export", "import"]); n.add_argument("name")
+    n.add_argument("file", nargs="?"); n.add_argument("--format", default="json"); n.add_argument("--domain")
+    n.add_argument("-o", "--output"); n.add_argument("--replace-domains", action="store_true"); n.set_defaults(f=cmd_cookies)
+    for act in ("check", "restart", "stop", "start"):
+        n = s.add_parser(act); n.add_argument("name"); n.set_defaults(f=cmd_action, action=act)
+    s.add_parser("sync").set_defaults(f=cmd_sync)
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""sbx-pf-guard: keep the browser-sandbox pf rules in force (LaunchDaemon local.sbx-pf, at boot + every 30 s).
+
+1. main ruleset missing anchor "com.apple/*"  -> pfctl -f /etc/pf.conf
+2. pf disabled                                -> pfctl -E
+3. any sandbox GID unprotected                -> reload /etc/pf.anchors/sbx-browser
+If a GID is still unprotected afterwards, every process of that GID is killed (fail closed).
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/sbx")
+import sbxpf  # noqa: E402
+
+LOG = "/var/log/sbx-pf.log"
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%F %T')} {msg}\n")
+
+
+def run(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def sandbox_pids(gid):
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,rgid=,gid="], capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) == 3 and (int(p[1]) == gid or int(p[2]) == gid):
+            pids.append(int(p[0]))
+    return pids
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("root only")
+    if not sbxpf.main_has_anchor():
+        code, out = run(sbxpf.PFCTL, "-f", "/etc/pf.conf")
+        log(f"main ruleset lacked com.apple anchor; reloaded /etc/pf.conf rc={code} {out[-200:]}")
+    if not sbxpf.enabled():
+        code, out = run(sbxpf.PFCTL, "-E")
+        log(f"pf was disabled; pfctl -E rc={code} {out[-200:]}")
+    gids = sbxpf.file_gids()
+    rules = sbxpf.anchor_rules()
+    if not all(sbxpf.gid_protected(g, rules) for g in gids):
+        code, out = run(sbxpf.PFCTL, "-a", sbxpf.ANCHOR, "-f", sbxpf.RULES)
+        log(f"anchor incomplete; reloaded {sbxpf.RULES} rc={code} {out[-200:]}")
+    bad = {g: sbxpf.check(g) for g in gids}
+    bad = {g: why for g, why in bad.items() if why}
+    for g, why in bad.items():
+        pids = sandbox_pids(g)
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+        log(f"FAIL-CLOSED gid {g}: {why}; killed {len(pids)} processes")
+    sys.exit(1 if bad else 0)
+
+
+main()

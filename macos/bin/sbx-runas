@@ -1,0 +1,27 @@
+#!/usr/bin/python3 -I
+"""sbx-runas GID CMD... : run CMD as the desktop user (sbx.conf "user") with primary group GID (721-799 only).
+pf matches sockets by group, so each browser sandbox gets its own GID while its windows
+still belong to that user's desktop session. Root only.
+Refuses to start unless pf is enabled and the sandbox anchor blocks tcp+udp for GID."""
+import json
+import os
+import pwd
+import sys
+
+sys.path.insert(0, "/usr/local/sbx")
+import sbxpf  # noqa: E402
+
+if os.geteuid() != 0 or len(sys.argv) < 3:
+    sys.exit("usage (root): sbx-runas GID CMD...")
+gid = int(sys.argv[1])
+if not 721 <= gid <= 799:
+    sys.exit("gid out of sandbox range")
+why = sbxpf.check(gid)
+if why:
+    sys.exit(f"sbx-runas: refusing to start gid {gid}: {why}")
+u = pwd.getpwnam(json.load(open("/usr/local/sbx/etc/sbx.conf"))["user"])
+os.setgroups([gid])
+os.setgid(gid)
+os.setuid(u.pw_uid)
+os.environ.update(HOME=u.pw_dir, USER=u.pw_name, LOGNAME=u.pw_name)
+os.execvp(sys.argv[2], sys.argv[2:])

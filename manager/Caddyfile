@@ -1,0 +1,17 @@
+# sbx gateway: the only LAN-facing port (13000). Zoraxy (SSO) -> here.
+# Browser traffic must carry X-Sbx-Gate (injected by Zoraxy after SSO), so the LAN cannot bypass SSO.
+# /api/* may instead use a Bearer token; the manager checks either credential itself.
+{
+	auto_https off
+}
+:80 {
+	route {
+		@nokey {
+			not header X-Sbx-Gate {$GATE_KEY}
+			not path /api/*
+		}
+		respond @nokey "forbidden" 403
+		import /etc/caddy/sandboxes/*.caddy
+		reverse_proxy sbx-manager:8000
+	}
+}

@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>浏览器沙盒</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --mute:#6b7280; --line:#e5e7eb;
+          --ok:#15803d; --bad:#b91c1c; --warn:#b45309; --down:#2563eb; --up:#d97706; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111418; --card:#1a1f26; --fg:#e5e7eb; --mute:#9ca3af; --line:#2b323c;
+            --ok:#4ade80; --bad:#f87171; --warn:#fbbf24; --down:#60a5fa; --up:#fbbf24; } }
+  * { box-sizing:border-box }
+  html, body { height:100% }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:var(--bg); color:var(--fg);
+         display:flex; flex-direction:column; overflow:hidden }
+  header { display:flex; align-items:stretch; gap:4px; padding:0 12px; border-bottom:1px solid var(--line); background:var(--card); flex:none }
+  header h1 { font-size:15px; margin:0 12px 0 4px; align-self:center; white-space:nowrap }
+  #tabs { display:flex; gap:2px; overflow-x:auto; flex:1 }
+  .tab { padding:9px 14px; cursor:pointer; border-bottom:2px solid transparent; white-space:nowrap; display:flex; align-items:center; gap:6px; color:var(--mute) }
+  .tab:hover { color:var(--fg) }
+  .tab.on { color:var(--fg); border-bottom-color:var(--down); font-weight:600 }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--mute); display:inline-block }
+  .dot.ok { background:var(--ok) } .dot.bad { background:var(--bad) }
+  .tab .live { font-size:10px; color:var(--down) }
+  .hr { display:flex; align-items:center; gap:10px; font-size:12px; color:var(--mute); white-space:nowrap }
+  .hr select { font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:4px }
+  #panes { flex:1; min-height:0; position:relative }
+  .pane { position:absolute; inset:0; display:none }
+  .pane.on { display:flex; flex-direction:column }
+  #ov { overflow:auto }
+  #list { padding:20px 24px; display:grid; gap:16px; grid-template-columns:repeat(auto-fill,minmax(520px,1fr)) }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:8px }
+  .name { font-size:17px; font-weight:600 } .mute { color:var(--mute) }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; border:1px solid currentColor }
+  .ok { color:var(--ok) } .bad { color:var(--bad) } .warn { color:var(--warn) }
+  .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin:14px 0 }
+  .k { font-size:12px; color:var(--mute) } .v { font-size:16px; font-variant-numeric:tabular-nums }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center }
+  button, a.btn { font:inherit; padding:5px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; text-decoration:none }
+  button.primary { background:var(--down); color:#fff; border-color:var(--down) }
+  .small { font-size:12px; padding:3px 9px }
+  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px }
+  td { padding:3px 4px; border-top:1px solid var(--line) } td.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap }
+  td.h { max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  svg { width:100%; height:60px; display:block } .legend { font-size:12px }
+  .check { font-size:12px; margin-top:8px; white-space:pre-wrap }
+  .bar { display:flex; align-items:center; gap:10px; padding:5px 12px; border-bottom:1px solid var(--line); background:var(--card); font-size:12px; flex:none }
+  .bar .sp { flex:1 }
+  .stats { display:flex; gap:14px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden }
+  .stats b { font-weight:500; color:var(--fg) } .stats .k2 { color:var(--mute) }
+  #maint { padding:14px 24px 0; display:flex; gap:10px; flex-wrap:wrap; font-size:12px }
+  .chip { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:6px 10px; cursor:help; max-width:100% }
+  .chip details summary { cursor:pointer; list-style:none } .chip ul { margin:6px 0 0; padding-left:16px }
+  #tools { padding:14px 24px 0; display:flex; gap:10px; align-items:center; flex-wrap:wrap }
+  dialog { border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--fg); padding:18px 20px; width:min(560px,92vw) }
+  dialog::backdrop { background:rgba(0,0,0,.35) }
+  dialog h3 { margin:0 0 12px; font-size:16px }
+  .f { display:grid; grid-template-columns:110px 1fr; gap:8px 10px; align-items:center }
+  .f input[type=text], .f input[type=number], .f select { font:inherit; padding:4px 6px; border:1px solid var(--line); border-radius:5px; background:var(--bg); color:var(--fg); width:100% }
+  .hint { font-size:12px; color:var(--mute); margin-top:8px }
+  .joblog { font:12px/1.5 ui-monospace,Menlo,monospace; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; max-height:300px; overflow:auto; white-space:pre-wrap; margin-top:10px }
+  .acts { display:flex; gap:8px; justify-content:flex-end; margin-top:14px }
+  .ttl { font-size:12px }
+  button.danger { color:var(--bad); border-color:var(--bad) }
+  .stage { flex:1; min-height:0; position:relative; background:#000 }
+  .stage iframe { position:absolute; inset:0; width:100%; height:100%; border:0 }
+  .idle { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; color:#ccc; background:var(--bg) }
+  .idle .mute { color:var(--mute) }
+</style>
+</head>
+<body>
+<header>
+  <h1>浏览器沙盒</h1>
+  <nav id="tabs"></nav>
+  <div class="hr">
+    <label>后台桌面闲置
+      <select id="idle">
+        <option value="10">10 分钟</option><option value="30">30 分钟</option>
+        <option value="60">60 分钟</option><option value="0">不断开</option>
+      </select> 后断开</label>
+    <span id="at"></span>
+  </div>
+</header>
+<div id="panes"><section class="pane" id="ov"><div id="tools"><button class="primary" onclick="openNew()">＋ 新建沙盒</button><span id="jobs" class="mute"></span></div><div id="maint"></div><main id="list"></main></section></div>
+<script>
+const fmtB = b => { if (b == null) return "–"; const u=["B","KB","MB","GB","TB"]; let i=0; while (b>=1024 && i<u.length-1) { b/=1024; i++ } return (i?b.toFixed(1):b)+" "+u[i] };
+const fmtR = b => fmtB(b) + "/s";
+const ago = s => { if (!s) return "–"; const d=Math.floor((Date.now()-new Date(s))/1000); if (d<0) return "–";
+  if (d<3600) return Math.floor(d/60)+" 分钟"; if (d<86400) return Math.floor(d/3600)+" 小时"; return Math.floor(d/86400)+" 天" };
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const $ = id => document.getElementById(id);
+const checks = {};
+let last;                       // last /api/status
+let active = "";                // "" = overview, else sandbox name
+const desk = {};                // name -> {pane, stage, iframe|null, lastSeen, url}
+
+// ---------- overview cards (unchanged data, desktop opens in a tab) ----------
+function spark(h) {
+  if (!h || h.length < 2) return '<svg></svg>';
+  const max = Math.max(1, ...h.map(p => Math.max(p[1], p[2])));
+  const W = 500, H = 56, n = h.length;
+  const pts = i => h.map((p, j) => `${(j/(n-1)*W).toFixed(1)},${(H - p[i]/max*H + 2).toFixed(1)}`).join(" ");
+  return `<svg viewBox="0 0 ${W} 60" preserveAspectRatio="none">
+    <polyline fill="none" stroke="var(--down)" stroke-width="1.5" points="${pts(1)}"/>
+    <polyline fill="none" stroke="var(--up)" stroke-width="1.5" points="${pts(2)}"/></svg>
+    <div class="legend mute"><span style="color:var(--down)">■</span> 下行 <span style="color:var(--up)">■</span> 上行 · 近 10 分钟 · 峰值 ${fmtR(max)}</div>`;
+}
+const isMac = s => s.kind === "mac";
+const isRun = s => isMac(s) ? s.desk?.status === "running" : (s.gw?.status === "running" && s.browser?.status === "running");
+const health = s => !isRun(s) ? "bad" : (s.exit && !s.exit.ok ? "bad" : "ok");
+
+function macCard(s) {
+  const run = isRun(s), ex = s.exit || {}, t = s.traffic;
+  const exitPill = ex.ok ? `<span class="pill ok">出口正确</span>` : `<span class="pill bad">${ex.ip ? "出口异常" : "无法出网"}</span>`;
+  const hosts = (t?.top_hosts || []).map(h => `<tr><td class="h">${esc(h.host)}</td><td class="n">${h.n}</td><td class="n">${fmtB(h.down)}</td><td class="n">${fmtB(h.up)}</td></tr>`).join("");
+  return `<section class="card">
+    <div class="top"><div><span class="name">${esc(s.name)}</span> <span class="pill">macOS</span> <span class="mute">${esc(s.note)}</span></div>
+      <div>${run ? `<span class="pill ok">桌面在线</span>` : `<span class="pill bad">桌面离线</span>`} ${exitPill}</div></div>
+    <div class="mute" style="margin-top:6px">出口 ${esc(ex.ip || ex.error || "–")} · ${esc(ex.city || "")} ${esc(ex.country || "")} · ${esc(ex.org || "")}
+      <br>时区 ${esc(s.tz)} · 预期 IP ${esc(s.expected_ip)} · 宿主机 macOS 原生 Chrome（非容器）</div>
+    <div class="grid">
+      <div><div class="k">下行</div><div class="v">${t ? fmtR(t.rate_down) : "–"}</div></div>
+      <div><div class="k">上行</div><div class="v">${t ? fmtR(t.rate_up) : "–"}</div></div>
+      <div><div class="k">累计 ↓ / ↑</div><div class="v">${t ? fmtB(t.down_total) + " / " + fmtB(t.up_total) : "–"}</div></div>
+      <div><div class="k">连接数</div><div class="v">${t ? t.conns : "–"}</div></div>
+    </div>
+    ${spark(s.history)}
+    <table><tr class="mute"><td>当前连接的目标</td><td class="n">连接</td><td class="n">↓</td><td class="n">↑</td></tr>${hosts || `<tr><td class="mute" colspan="4">暂无连接</td></tr>`}</table>
+    ${macUnits(s)}
+    <div class="mute" style="margin-top:6px">CDP：${s.cdp ? `<b>已开启</b> · <code>${esc(location.origin)}/api/cdp/${esc(s.name)}</code>
+      <span title="局域网程序用 http://<manager>:13000/api/cdp/${esc(s.name)} + Authorization: Bearer <API token>；Playwright: chromium.connectOverCDP(url, {headers})">（需 API token）</span>`
+      : "已关闭"}</div>
+    <div class="row"><button class="primary" onclick="show('${s.name}')">打开桌面</button>
+      <button onclick="macCheck('${s.name}')">出口检测</button>
+      <button onclick="macAct('${s.name}','restart','重启 Chrome？标签页会自动恢复。')">重启 Chrome</button>
+      <button onclick="macAct('${s.name}','restart-vnc')">重启画面服务</button>
+      <button onclick="macCdp('${s.name}', ${!s.cdp})">${s.cdp ? "关闭 CDP" : "开启 CDP"}</button>
+      <button class="danger" onclick="openDestroy('${s.name}')">销毁</button></div>
+    ${checks[s.name] ? `<div class="check">${checks[s.name]}</div>` : ""}
+  </section>`;
+}
+
+function macUnits(s) {
+  if (!s.units) return "";
+  const names = {proxy: "代理", display: "虚拟屏", vnc: "VNC", novnc: "noVNC", chrome: "Chrome"};
+  const bad = Object.entries(names).filter(([k]) => s.units[k] !== "running").map(([k, l]) => `${l}：${s.units[k] || "未加载"}`);
+  return bad.length ? `<div class="bad" style="margin-top:6px">⚠ ${esc(bad.join(" · "))}</div>` : "";
+}
+async function macAct(name, a, ask) {
+  if (ask && !confirm(ask)) return;
+  try { await api("POST", `api/sbx/${name}/${a}`); checks[name] = a === "restart" ? "Chrome 已重启" : "画面服务已重启，桌面会自动重连"; }
+  catch (e) { checks[name] = "❌ " + e.message }
+  renderList(); setTimeout(load, 1500);
+}
+async function macCheck(name) {
+  checks[name] = "检测中…"; renderList();
+  try { const d = await api("POST", `api/sbx/${name}/check`);
+    checks[name] = d.ok ? `✅ 出口正确：${d.ip} ${d.city || ""} ${d.country || ""} · ${d.org || ""}` : `❌ ${d.ip ? "出口异常：" + d.ip : d.error}`; }
+  catch (e) { checks[name] = "❌ " + e.message }
+  renderList();
+}
+async function macCdp(name, on) {
+  if (!confirm(on ? `开启 ${name} 的 CDP？Chrome 会重启（标签页自动恢复）。` : `关闭 ${name} 的 CDP？Chrome 会重启，正在使用 CDP 的程序会断开。`)) return;
+  checks[name] = "切换中…"; renderList();
+  try { await api("POST", `api/sbx/${name}/cdp`, {enabled: on}); checks[name] = on ? "CDP 已开启" : "CDP 已关闭"; }
+  catch (e) { checks[name] = "❌ " + e.message }
+  load();
+}
+
+function card(s) {
+  if (isMac(s)) return macCard(s);
+  const run = isRun(s);
+  const ex = s.exit || {}, t = s.traffic, rb = s.res_browser, node = s.node || {};
+  const exitPill = ex.ok ? `<span class="pill ok">出口正确</span>`
+                  : `<span class="pill bad">${ex.ip ? "出口异常" : "无法出网"}</span>`;
+  const nodeOk = node.delay_ms ? `<span class="ok">${node.delay_ms} ms</span>` : `<span class="bad">${esc(node.error || "不可用")}</span>`;
+  const hosts = (t?.top_hosts || []).map(h => `<tr><td class="h">${esc(h.host)}</td><td class="n">${h.n}</td><td class="n">${fmtB(h.down)}</td><td class="n">${fmtB(h.up)}</td></tr>`).join("");
+  const ck = checks[s.name];
+  return `<section class="card">
+    <div class="top"><div><span class="name">${esc(s.name)}</span> <span class="mute">${esc(s.note)}</span> ${ttlBadge(s)}</div>
+      <div>${run ? '<span class="pill ok">运行中</span>' : '<span class="pill bad">已停止</span>'} ${exitPill}</div></div>
+    <div class="mute" style="margin-top:6px">出口 ${esc(ex.ip || ex.error || "–")} · ${esc(ex.city || "")} ${esc(ex.country || "")} · ${esc(ex.org || "")}
+      <br>节点 ${esc(node.node || s.pinned_node)} · ${nodeOk} · 时区 ${esc(s.tz)} · 预期 IP ${esc(s.expected_ip)}</div>
+    <div class="grid">
+      <div><div class="k">下行</div><div class="v">${t ? fmtR(t.rate_down) : "–"}</div></div>
+      <div><div class="k">上行</div><div class="v">${t ? fmtR(t.rate_up) : "–"}</div></div>
+      <div><div class="k">累计 ↓ / ↑</div><div class="v">${t ? fmtB(t.down_total) + " / " + fmtB(t.up_total) : "–"}</div></div>
+      <div><div class="k">连接数</div><div class="v">${t ? t.conns : "–"}</div></div>
+      <div><div class="k">浏览器 CPU</div><div class="v">${rb ? rb.cpu + "%" : "–"}</div></div>
+      <div><div class="k">浏览器内存</div><div class="v">${rb ? rb.mem_mb + " MB" : "–"}</div></div>
+      <div><div class="k">已运行</div><div class="v">${run ? ago(s.browser.started) : "–"}</div></div>
+      <div><div class="k">网关重启次数</div><div class="v">${s.gw?.restarts ?? "–"}</div></div>
+    </div>
+    ${spark(s.history)}
+    <table><tr class="mute"><td>当前连接的目标</td><td class="n">连接</td><td class="n">↓</td><td class="n">↑</td></tr>${hosts || '<tr><td class="mute" colspan="4">暂无连接</td></tr>'}</table>
+    <div class="row">
+      <button class="primary" onclick="show('${s.name}')">打开桌面</button>
+      <button onclick="act('${s.name}','check')">泄露检测</button>
+      <button onclick="act('${s.name}','restart')">重启</button>
+      ${run ? `<button onclick="act('${s.name}','stop')">停止</button>` : `<button onclick="act('${s.name}','start')">启动</button>`}
+      <button onclick="openCookies('${s.name}')">Cookie</button>
+      <button onclick="openTtl('${s.name}')">有效期</button>
+      <button class="danger" onclick="openDestroy('${s.name}')">销毁</button>
+    </div>
+    ${ck ? `<div class="check">${ck}</div>` : ""}
+  </section>`;
+}
+
+async function act(name, a) {
+  if ((a === "stop" || a === "restart") && !confirm(`确定${a === "stop" ? "停止" : "重启"} ${name}？桌面会断开。`)) return;
+  if (a === "check") { checks[name] = "检测中…（约 30 秒）"; renderList(); }
+  if (a === "stop" || a === "restart") disconnect(name, a === "stop" ? "已停止" : "重启中，稍后点重新连接");
+  const r = await fetch(`api/sbx/${name}/${a}`, {method: "POST"});
+  const d = await r.json();
+  if (a === "check") {
+    const label = {exit_ip:"出口 IP", dns:"DNS 不泄露", eth0_bypass_blocked:"绕过网卡被拦截", udp_blocked:"UDP 被拦截", ipv6_blocked:"IPv6 被拦截"};
+    checks[name] = (d.all_pass ? "✅ 全部通过" : "❌ 有未通过项") + "\n" +
+      Object.entries(label).map(([k, l]) => `${d[k]?.pass ? "✓" : "✗"} ${l}：${typeof d[k]?.detail === "object" ? (d[k].detail.ip || d[k].detail.error) : d[k]?.detail}`).join("\n");
+  }
+  load();
+}
+
+// ---------- desktop tabs ----------
+function ensurePane(s) {
+  if (desk[s.name]) return desk[s.name];
+  const pane = document.createElement("section");
+  pane.className = "pane";
+  pane.innerHTML = `<div class="bar">
+      <span class="dot"></span><b>${esc(s.name)}</b><span class="mute info"></span><span class="stats"></span><span class="sp"></span>
+      <button class="small" data-a="fs" title="全屏后 ⌘W 等多数快捷键会交给沙盒">全屏</button>
+      <button class="small" data-a="re">重新连接</button>
+      <button class="small" data-a="off">断开</button>
+      <a class="btn small" href="${esc(s.url)}" target="_blank" rel="noopener">新窗口</a>
+    </div><div class="stage"></div>`;
+  $("panes").appendChild(pane);
+  const d = desk[s.name] = {pane, stage: pane.querySelector(".stage"), iframe: null, lastSeen: 0, url: s.url, note: ""};
+  pane.querySelector('[data-a="fs"]').onclick = () => fullscreen(s.name);
+  pane.querySelector('[data-a="re"]').onclick = () => { disconnect(s.name); connect(s.name); };
+  pane.querySelector('[data-a="off"]').onclick = () => disconnect(s.name, "已手动断开");
+  idleView(d, "");
+  return d;
+}
+
+function idleView(d, why) {
+  d.stage.innerHTML = `<div class="idle"><div>${why ? esc(why) : "未连接"}</div>
+    <button class="primary">连接桌面</button><div class="mute">连接只在打开这个标签时建立</div></div>`;
+  d.stage.querySelector("button").onclick = () => connect(Object.keys(desk).find(k => desk[k] === d));
+}
+
+function connect(name) {
+  const d = desk[name]; if (!d || d.iframe) return;
+  d.stage.innerHTML = "";
+  const f = document.createElement("iframe");
+  f.src = d.url;
+  f.allow = "clipboard-read; clipboard-write; fullscreen; keyboard-map; autoplay";
+  f.allowFullscreen = true;
+  d.stage.appendChild(f);
+  d.iframe = f; d.lastSeen = Date.now();
+  if (active === name) setTimeout(() => f.focus(), 300);
+  renderTabs();
+}
+
+function disconnect(name, why) {
+  const d = desk[name]; if (!d) return;
+  if (d.iframe) { d.iframe.src = "about:blank"; d.iframe.remove(); d.iframe = null; }
+  idleView(d, why || "");
+  renderTabs();
+}
+
+async function fullscreen(name) {
+  const d = desk[name]; if (!d) return;
+  if (!d.iframe) connect(name);
+  try {
+    await d.stage.requestFullscreen();
+    if (navigator.keyboard?.lock) await navigator.keyboard.lock();   // Chrome: route ⌘W/⌘T etc. to the page
+  } catch (e) { /* not supported: plain fullscreen or nothing */ }
+  d.iframe?.focus();
+}
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) navigator.keyboard?.unlock?.() });
+
+function show(name) {
+  if (name && !desk[name]) name = "";
+  if (active && desk[active]) desk[active].lastSeen = Date.now();
+  active = name;
+  $("ov").classList.toggle("on", !name);
+  for (const [n, d] of Object.entries(desk)) d.pane.classList.toggle("on", n === name);
+  if (name) { const d = desk[name]; if (!d.iframe) connect(name); else d.iframe.focus(); d.lastSeen = Date.now(); }
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", name ? "#" + name : location.pathname);
+  renderTabs(); setTitle();
+}
+
+function renderTabs() {
+  if (!last) return;
+  const tabs = [`<div class="tab ${active ? "" : "on"}" onclick="show('')">总览</div>`].concat(
+    last.sandboxes.map(s => `<div class="tab ${active === s.name ? "on" : ""}" onclick="show('${s.name}')" title="${esc(s.note)}">
+      <span class="dot ${health(s)}"></span>${esc(s.name)}${desk[s.name]?.iframe ? '<span class="live">●连接中</span>' : ""}</div>`));
+  $("tabs").innerHTML = tabs.join("");
+  for (const s of last.sandboxes) {
+    const d = desk[s.name]; if (!d) continue;
+    d.pane.querySelector(".bar .dot").className = "dot " + health(s);
+    const ex = s.exit || {};
+    d.pane.querySelector(".info").textContent = (s.note || "") + (isRun(s) ? "" : (isMac(s) ? " · 桌面离线" : " · 容器未运行"));
+    d.pane.querySelector(".stats").innerHTML = barStats(s);
+  }
+}
+
+function barStats(s) {
+  const ex = s.exit || {}, t = s.traffic, rb = s.res_browser, node = s.node || {};
+  const it = (k, v, cls = "") => `<span><span class="k2">${k}</span> <b class="${cls}">${v}</b></span>`;
+  if (isMac(s)) return [
+    it("出口", esc(ex.ip || "无法出网") + (ex.ip ? (ex.ok ? " ✓" : " ✗") : ""), ex.ok ? "ok" : "bad"),
+    it("↓", t ? fmtR(t.rate_down) : "–"), it("↑", t ? fmtR(t.rate_up) : "–"),
+    it("连接", t ? t.conns : "–"), it("累计", t ? fmtB(t.down_total + t.up_total) : "–"),
+  ].join("");
+  return [
+    it("出口", esc(ex.ip || "无法出网") + (ex.ip ? (ex.ok ? " ✓" : " ✗") : ""), ex.ok ? "ok" : "bad"),
+    it("延迟", node.delay_ms ? node.delay_ms + " ms" : "–", node.delay_ms ? (node.delay_ms > 400 ? "warn" : "") : "bad"),
+    it("↓", t ? fmtR(t.rate_down) : "–"), it("↑", t ? fmtR(t.rate_up) : "–"),
+    it("连接", t ? t.conns : "–"),
+    it("CPU", rb ? rb.cpu + "%" : "–"), it("内存", rb ? rb.mem_mb + " MB" : "–"),
+    it("累计", t ? fmtB(t.down_total + t.up_total) : "–"),
+  ].join("");
+}
+
+function setTitle() {
+  const s = active && last?.sandboxes.find(x => x.name === active);
+  if (!s) { const bad = last?.sandboxes.filter(x => health(x) === "bad").length; document.title = (bad ? `⚠${bad} · ` : "") + "浏览器沙盒"; return; }
+  const t = s.traffic, rb = s.res_browser;
+  document.title = `${health(s) === "ok" ? "●" : "⚠"} ${s.name} · ↓${t ? fmtR(t.rate_down) : "–"} · ${rb ? rb.mem_mb + "MB" : "–"} · ${s.node?.delay_ms ? s.node.delay_ms + "ms" : "–"}`;
+}
+
+const LV = {ok: "ok", info: "", warn: "warn", bad: "bad"};
+function renderMaint() {
+  const m = last?.maint || {};
+  const job = (k, label, sched) => {
+    const j = m[k];
+    if (!j) return `<div class="chip"><span class="mute">${label}</span> 尚未运行 <span class="mute">· ${sched}</span></div>`;
+    const lv = j.level || "ok", when = new Date(j.at * 1000).toLocaleString([], {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+    const items = (j.items || []).map(i => `<li class="${LV[i.level]}">${esc(i.what)}：${esc(i.msg)}</li>`).join("");
+    const head = `<span class="mute">${label}</span> <b class="${LV[lv]}">${{ok: "正常", info: "正常", warn: "注意", bad: "异常"}[lv]}</b> <span class="mute">· ${when} · ${sched}</span>`;
+    return `<div class="chip">${items ? `<details${lv === "bad" || lv === "warn" ? " open" : ""}><summary>${head}</summary><ul>${items}</ul></details>` : head + (j.msg ? ` · ${esc(j.msg)}` : "")}</div>`;
+  };
+  $("maint").innerHTML = job("patrol", "巡检", "每天 09:00") + job("backup", "备份", "每天 03:30") + job("update", "镜像更新", "每周一 04:30");
+}
+
+function renderList() { if (last) $("list").innerHTML = last.sandboxes.map(card).join(""); }
+
+async function load() {
+  try {
+    last = await (await fetch("api/status")).json();
+    const names = new Set(last.sandboxes.map(s => s.name));
+    last.sandboxes.forEach(ensurePane);
+    for (const n of Object.keys(desk)) if (!names.has(n)) { disconnect(n); desk[n].pane.remove(); delete desk[n]; if (active === n) show(""); }
+    renderList(); renderTabs(); renderMaint(); setTitle();
+    $("jobs").textContent = (last.jobs || []).map(j => `进行中：${{create: "创建", "create-mac": "创建 Mac 沙盒", destroy: "销毁", expire: "到期销毁", "cookie-import": "导入 Cookie", sync: "同步"}[j.kind] || j.kind} ${j.target}`).join(" · ");
+    $("at").textContent = "更新于 " + new Date(last.at * 1000).toLocaleTimeString();
+  } catch (e) { $("at").textContent = "无法获取状态：" + e; }
+}
+
+
+// ---------- lifecycle / cookies UI ----------
+const dlg = $("dlg");
+const left = t => { const d = t - Date.now() / 1000; if (d <= 0) return "即将销毁";
+  const h = Math.floor(d / 3600), m = Math.floor(d % 3600 / 60); return h >= 24 ? `${Math.floor(h / 24)} 天 ${h % 24} 小时` : h ? `${h} 小时 ${m} 分` : `${m} 分钟` };
+function ttlBadge(s) { return s.expires_at ? `<span class="pill warn ttl" title="到期自动销毁${s.export_on_expire ? "，销毁前导出 Cookie" : ""}">⏱ 剩 ${left(s.expires_at)}</span>` : "" }
+
+async function api(method, url, body, raw) {
+  const r = await fetch(url, {method, headers: raw ? {"Content-Type": "text/plain"} : body ? {"Content-Type": "application/json"} : {},
+                              body: raw ?? (body ? JSON.stringify(body) : undefined)});
+  const t = await r.text(); let d; try { d = JSON.parse(t) } catch { d = {detail: t} }
+  if (!r.ok) throw new Error(d.detail || r.status);
+  return d;
+}
+
+function follow(jid, el, done) {
+  const tick = async () => {
+    let j; try { j = await api("GET", `api/jobs/${jid}`) } catch (e) { el.textContent += "\n" + e; return }
+    el.textContent = j.log.join("\n"); el.scrollTop = el.scrollHeight;
+    if (j.state === "running") return setTimeout(tick, 1500);
+    el.textContent += j.state === "ok" ? "\n✅ 成功" : `\n❌ ${j.error || "失败"}`;
+    load(); done && done(j);
+  };
+  tick();
+}
+
+async function openNew() {
+  const macUsed = (last?.sandboxes || []).filter(x => x.kind === "mac").length;
+  dlg.innerHTML = `<h3>新建沙盒</h3><div class="f">
+    <label>类型</label><select id="n_kind"><option value="linux">Linux 容器（Chromium）</option>
+      <option value="mac" ${macUsed >= 3 ? "disabled" : ""}>macOS 原生 Chrome（已用 ${macUsed}/3）</option></select>
+    <label>名字</label><input type="text" id="n_name" placeholder="留空自动生成，如 tmp3fa1；小写字母+数字">
+    <label>出口节点</label><select id="n_node"><option>加载中…</option></select>
+    <label>备注</label><input type="text" id="n_note" placeholder="如：Google 账号 2">
+    <label class="mx">初始分辨率</label><select class="mx" id="n_res"><option value="1440x900">1440 × 900</option>
+      <option value="1920x1080">1920 × 1080</option><option value="1280x800">1280 × 800</option><option value="900x1400">900 × 1400（竖屏）</option></select>
+    <label class="mx"></label><label class="mx"><input type="checkbox" id="n_cdp" checked> 开启 CDP（AI / 自动化可远程控制，需 API token）</label>
+    <label class="lx">有效期</label><select class="lx" id="n_ttl"><option value="">永久</option><option value="60">1 小时</option><option value="120">2 小时</option>
+      <option value="360">6 小时</option><option value="1440">1 天</option><option value="10080">7 天</option></select>
+    <label class="lx"></label><label class="lx"><input type="checkbox" id="n_exp"> 到期销毁前先导出 Cookie</label>
+    <label class="lx">导入 Cookie</label><input class="lx" type="file" id="n_ck" accept=".json,.txt">
+  </div>
+  <div class="hint lx">每个沙盒独占一个节点（独立出口 IP）。被其他分组使用的节点、直连节点不能选。导入的 Cookie 会在泄露检测通过后写入。</div>
+  <div class="hint mx">macOS 原生 Chrome：真实 Apple GPU 指纹，独立虚拟屏 + 独立出口，最多 3 个。分辨率之后会随你的浏览器窗口自动调整。</div>
+  <div class="joblog" id="n_log" hidden></div>
+  <div class="acts"><button onclick="dlg.close()">关闭</button><button class="primary" id="n_go">创建</button></div>`;
+  dlg.showModal();
+  const kindView = () => { const mac = $("n_kind").value === "mac";
+    dlg.querySelectorAll(".mx").forEach(e => e.style.display = mac ? "" : "none");
+    dlg.querySelectorAll(".lx").forEach(e => e.style.display = mac ? "none" : ""); };
+  $("n_kind").onchange = kindView; kindView();
+  try {
+    const ns = (await api("GET", "api/nodes")).filter(n => !/^(PASS|REJECT|DIRECT|COMPATIBLE)/i.test(n.name));
+    const ok = ns.filter(n => n.usable).sort((a, b) => (a.delay || 9e9) - (b.delay || 9e9));
+    const no = ns.filter(n => !n.usable);
+    $("n_node").innerHTML = `<option value="auto:美国">自动：美国最快的空闲节点</option><option value="auto">自动：任意地区最快的空闲节点</option>` +
+      `<optgroup label="空闲节点">${ok.map(n => `<option value="${esc(n.name)}">${esc(n.name)} · ${n.delay ? n.delay + " ms" : "无延迟数据"}</option>`).join("")}</optgroup>` +
+      `<optgroup label="不可用">${no.map(n => `<option disabled>${esc(n.name)} · ${esc(n.why)}</option>`).join("")}</optgroup>`;
+  } catch (e) { $("n_node").innerHTML = `<option value="auto:美国">自动：美国（节点列表加载失败：${esc(e.message)}）</option>` }
+  $("n_go").onclick = async () => {
+    const f = $("n_ck").files[0];
+    const [rw, rh] = $("n_res").value.split("x").map(Number);
+    const spec = $("n_kind").value === "mac"
+      ? {kind: "mac", name: $("n_name").value.trim() || null, node: $("n_node").value, note: $("n_note").value.trim(),
+         width: rw, height: rh, cdp: $("n_cdp").checked}
+      : {name: $("n_name").value.trim() || null, node: $("n_node").value, note: $("n_note").value.trim(),
+                  ttl_minutes: $("n_ttl").value ? +$("n_ttl").value : null, export_on_expire: $("n_exp").checked,
+                  cookies: f ? await f.text() : null};
+    $("n_go").disabled = true; const lg = $("n_log"); lg.hidden = false; lg.textContent = "提交中…";
+    try { const {job} = await api("POST", "api/sandboxes", spec);
+      follow(job, lg, j => { $("n_go").disabled = false; if (j.state === "ok") { dlg.close(); setTimeout(() => show(j.result.name), 600) } });
+    } catch (e) { lg.textContent = "❌ " + e.message; $("n_go").disabled = false }
+  };
+}
+
+function openDestroy(name) {
+  const mac = (last?.sandboxes || []).some(x => x.name === name && x.kind === "mac");
+  dlg.innerHTML = `<h3>销毁 ${esc(name)}</h3>
+  <div>${mac ? "会停止并删除这个 Mac 沙盒的 Chrome、虚拟屏、VNC 和代理，删除它的 Clash 用户和分组，释放槽位。"
+             : "会停止并删除容器、删除它的 Clash 用户和分组，桌面路径失效。"}</div>
+  <div class="f" style="margin-top:12px">
+    <label></label><label><input type="checkbox" id="d_arc" checked> 归档浏览器配置（可恢复，保留 14 天）</label>
+    <label ${mac ? 'style="display:none"' : ""}></label><label ${mac ? 'style="display:none"' : ""}><input type="checkbox" id="d_exp"> 先导出 Cookie 到服务器 exports/</label>
+    <label>确认</label><input type="text" id="d_name" placeholder="输入 ${esc(name)} 确认">
+  </div><div class="joblog" id="d_log" hidden></div>
+  <div class="acts"><button onclick="dlg.close()">取消</button><button class="danger" id="d_go">销毁</button></div>`;
+  dlg.showModal();
+  $("d_go").onclick = async () => {
+    if ($("d_name").value.trim() !== name) { $("d_name").focus(); return }
+    disconnect(name, "已销毁");
+    $("d_go").disabled = true; const lg = $("d_log"); lg.hidden = false;
+    try { const {job} = await api("DELETE", `api/sandboxes/${name}?archive=${$("d_arc").checked}&export_cookies=${$("d_exp").checked}`);
+      follow(job, lg, j => { if (j.state === "ok") { if (active === name) show(""); setTimeout(() => dlg.close(), 1200) } });
+    } catch (e) { lg.textContent = "❌ " + e.message }
+  };
+}
+
+function openTtl(name) {
+  const s = last.sandboxes.find(x => x.name === name) || {};
+  dlg.innerHTML = `<h3>${esc(name)} 有效期</h3>
+  <div>${s.expires_at ? `当前：${new Date(s.expires_at * 1000).toLocaleString()} 到期（剩 ${left(s.expires_at)}）` : "当前：永久"}</div>
+  <div class="f" style="margin-top:12px">
+    <label>设置为</label><select id="t_m"><option value="60">1 小时</option><option value="120">2 小时</option><option value="360">6 小时</option>
+      <option value="1440">1 天</option><option value="10080">7 天</option></select>
+    <label></label><label><input type="checkbox" id="t_ext" ${s.expires_at ? "checked" : ""}> 在当前到期时间上延长（否则从现在算）</label>
+    <label></label><label><input type="checkbox" id="t_exp" ${s.export_on_expire ? "checked" : ""}> 到期销毁前导出 Cookie</label>
+  </div>
+  <div class="acts"><button onclick="dlg.close()">取消</button>${s.expires_at ? `<button id="t_off">改为永久</button>` : ""}<button class="primary" id="t_go">保存</button></div>`;
+  dlg.showModal();
+  const save = async body => { try { await api("POST", `api/sbx/${name}/ttl`, body); dlg.close(); load() } catch (e) { alert(e.message) } };
+  $("t_go").onclick = () => save({minutes: +$("t_m").value, extend: $("t_ext").checked, export_on_expire: $("t_exp").checked});
+  if ($("t_off")) $("t_off").onclick = () => save({minutes: null});
+}
+
+function openCookies(name) {
+  dlg.innerHTML = `<h3>${esc(name)} 的 Cookie</h3>
+  <div class="f">
+    <label>格式</label><select id="c_fmt"><option value="json">JSON（Cookie-Editor / EditThisCookie 扩展）</option>
+      <option value="playwright">Playwright storageState</option><option value="netscape">cookies.txt（Netscape，curl/yt-dlp）</option>
+      <option value="header">Cookie 请求头（需填域名）</option></select>
+    <label>只要域名</label><input type="text" id="c_dom" placeholder="如 google.com（含子域名）；留空=全部">
+  </div>
+  <div class="acts" style="justify-content:flex-start"><button class="primary" id="c_dl">导出下载</button></div>
+  <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+  <div class="f">
+    <label>导入文件</label><input type="file" id="c_file" accept=".json,.txt">
+    <label></label><label><input type="checkbox" id="c_rep"> 先清掉文件里出现的域名的旧 Cookie</label>
+  </div>
+  <div class="hint">导入时会停一下这个沙盒的浏览器（约 10 秒），桌面会断开重连。支持上面三种文件格式，自动识别。<br>
+    把 Google 登录 Cookie 搬到出口 IP 不同的沙盒，Google 会看到"同一会话换了地方"，可能要求重新验证。Cookie 等同于登录密码，导出的文件请妥善保管。</div>
+  <div class="joblog" id="c_log" hidden></div>
+  <div class="acts"><button onclick="dlg.close()">关闭</button><button id="c_go">导入</button></div>`;
+  dlg.showModal();
+  $("c_dl").onclick = () => {
+    const f = $("c_fmt").value, d = $("c_dom").value.trim();
+    if (f === "header" && !d) { $("c_dom").focus(); return }
+    const a = document.createElement("a");
+    a.href = `api/sbx/${name}/cookies?format=${f}&domain=${encodeURIComponent(d)}`; a.download = ""; a.click();
+  };
+  $("c_go").onclick = async () => {
+    const f = $("c_file").files[0]; if (!f) return;
+    const lg = $("c_log"); lg.hidden = false; lg.textContent = "上传中…"; disconnect(name, "正在导入 Cookie，完成后点重新连接");
+    try { const r = await api("POST", `api/sbx/${name}/cookies?replace_domains=${$("c_rep").checked}`, null, await f.text());
+      lg.textContent = `识别到 ${r.cookies} 条，写入中…`; follow(r.job, lg);
+    } catch (e) { lg.textContent = "❌ " + e.message }
+  };
+}
+
+// background desktops: drop the stream after N idle minutes
+const idleSel = $("idle");
+idleSel.value = localStorage.getItem("sbx.idle") || "30";
+idleSel.onchange = () => localStorage.setItem("sbx.idle", idleSel.value);
+setInterval(() => {
+  const min = +idleSel.value; if (!min) return;
+  for (const [n, d] of Object.entries(desk)) {
+    if (n === active && !document.hidden) { d.lastSeen = Date.now(); continue; }
+    if (d.iframe && Date.now() - d.lastSeen > min * 60000) disconnect(n, `后台闲置超过 ${min} 分钟，已自动断开`);
+  }
+}, 30000);
+document.addEventListener("visibilitychange", () => { if (active && desk[active]) desk[active].lastSeen = Date.now(); });
+
+// guard against an accidental ⌘W closing every desktop
+window.addEventListener("beforeunload", e => { if (Object.values(desk).some(d => d.iframe)) { e.preventDefault(); e.returnValue = ""; } });
+window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+
+load().then(() => show(location.hash.slice(1)));
+setInterval(load, 5000);
+</script>
+<dialog id="dlg"></dialog>
+</body>
+</html>
