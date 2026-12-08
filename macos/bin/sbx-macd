@@ -322,6 +322,84 @@ def status():
     return {"ok": True, "sandboxes": out}
 
 
+# ------------------------------------------------------------------ window watchdog
+# On macOS, closing Chrome's last window leaves the process running with nothing on the sandbox's
+# virtual display (and nothing to click to get it back). Every WATCH_EVERY s: if a sandbox's Chrome
+# (launchd-supervised, up for > 30 s) owns no window on two checks in a row, run its exact launch
+# command once more. Chrome's singleton hands that to the running instance, which opens a new window;
+# the extra process exits within a second. It goes through sbx-runas like the real one, so it is
+# isolated by pf even in the unexpected case that it does not hand off (then it is killed after 20 s).
+WINCOUNT = "/usr/local/sbx/sbx-wincount"
+WATCH_EVERY = 5
+_empty = {}      # name -> consecutive checks with 0 windows
+_last_fix = {}   # name -> time of the last reopen
+
+
+def proc_age(pid):
+    r = run("/bin/ps", "-o", "etime=", "-p", str(pid))
+    t = r.stdout.strip()
+    if r.returncode or not t:
+        return None
+    d, _, hms = t.rpartition("-")
+    parts = [int(x) for x in hms.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return (int(d) if d else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def reopen_window(n):
+    _, _, plist_path = labels(n)["chrome"]
+    args = plistlib.load(open(plist_path, "rb"))["ProgramArguments"]
+    p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        rc = p.wait(20)
+        log(f"watchdog {n}: no Chrome window -> asked the running instance for a new one (rc={rc})")
+    except subprocess.TimeoutExpired:
+        p.kill()
+        log(f"watchdog {n}: reopen did not hand off to the running Chrome within 20 s; killed it")
+
+
+def watch_once():
+    pids = {}
+    for f in os.listdir(DAEMONS):
+        m = re.match(r"^local\.sbx-mac-([a-z0-9]+)-chrome\.plist$", f)
+        if not m:
+            continue
+        st = unit_state("system", f"local.sbx-mac-{m.group(1)}-chrome")
+        if st.get("state") == "running" and st.get("pid") and (proc_age(st["pid"]) or 0) > 30:
+            pids[m.group(1)] = st["pid"]
+    for n in list(_empty):
+        if n not in pids:
+            _empty.pop(n)
+    if not pids:
+        return
+    r = run("/bin/launchctl", "asuser", str(UID), WINCOUNT, *map(str, pids.values()))
+    if r.returncode:
+        return   # cannot see the GUI session (logged out / at login window): never act on that
+    counts = dict(tuple(map(int, line.split())) for line in r.stdout.split("\n") if line.strip())
+    for n, pid in pids.items():
+        if counts.get(pid, 1) > 0:
+            _empty[n] = 0
+            continue
+        _empty[n] = _empty.get(n, 0) + 1
+        if _empty[n] >= 2 and time.time() - _last_fix.get(n, 0) > 30:
+            _last_fix[n] = time.time()
+            _empty[n] = 0
+            with LOCK:
+                reopen_window(n)
+
+
+def watchdog():
+    while True:
+        time.sleep(WATCH_EVERY)
+        if not os.path.exists(WINCOUNT):
+            continue
+        try:
+            watch_once()
+        except Exception as e:  # noqa: BLE001
+            log(f"watchdog error: {e!r}")
+
+
 class H(BaseHTTPRequestHandler):
     def _auth(self):
         a = self.headers.get("Authorization", "")
@@ -366,4 +444,5 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if os.geteuid() != 0:
         raise SystemExit("root only")
+    threading.Thread(target=watchdog, daemon=True).start()
     ThreadingHTTPServer(LISTEN, H).serve_forever()

@@ -41,9 +41,13 @@ GW_HOST="$(jget gw_host)"; GW_PORT="$(jget gw_port 17890)"; DUSER="$(jget user)"
 id "$DUSER" >/dev/null
 
 install -d -m 755 $SBX $SBX/disabled
-install -d -m 700 $SBX/etc
+install -d -m 711 $SBX/etc   # sbxgw must reach its own mac-<n>.json (0400); macd_token stays 0600
 for f in sbx-macd sbx-runas sbx-pf-guard; do install -m 755 "$HERE/bin/$f" $SBX/$f; done
 install -m 644 "$HERE/bin/sbxpf.py" $SBX/sbxpf.py
+# window watchdog helper (sbx-macd reopens a Chrome window when a sandbox has none)
+tmpw="$(mktemp -d)"
+clang -O2 -framework CoreGraphics -framework CoreFoundation "$HERE/wincount/sbx-wincount.c" -o "$tmpw/sbx-wincount"
+install -m 755 "$tmpw/sbx-wincount" $SBX/sbx-wincount; rm -rf "$tmpw"
 [[ -f $SBX/etc/macd_token ]] || { openssl rand -hex 24 > $SBX/etc/macd_token; chmod 600 $SBX/etc/macd_token; }
 [[ -x $SBX/sing-box ]] || echo "WARN: put a sing-box binary at $SBX/sing-box"
 
@@ -72,7 +76,9 @@ install -m 644 "$HERE/policy/com.google.Chrome.plist" "/Library/Managed Preferen
 for d in local.sbx-pf local.sbx-macd; do
   install -m 644 "$HERE/launchd/$d.plist" /Library/LaunchDaemons/$d.plist
   launchctl bootout system/$d 2>/dev/null || true
-  launchctl bootstrap system /Library/LaunchDaemons/$d.plist
+  for _ in $(seq 40); do launchctl print system/$d >/dev/null 2>&1 || break; sleep 0.25; done   # bootout is async
+  for _ in 1 2 3 4 5; do launchctl bootstrap system /Library/LaunchDaemons/$d.plist && break; sleep 1; done
+  launchctl print system/$d >/dev/null || { echo "failed to load $d"; exit 1; }
 done
 
 # the manager container reads the macd token from the sandbox root
