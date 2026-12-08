@@ -14,7 +14,7 @@ index e5cb4bf..21ac3b7 100644
  
          SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:(display) excludingWindows:(@[])];
 diff --git a/src/mac.m b/src/mac.m
-index f178611..0e7f3e1 100644
+index f178611..969390b 100644
 --- a/src/mac.m
 +++ b/src/mac.m
 @@ -27,6 +27,7 @@
@@ -207,7 +207,35 @@ index f178611..0e7f3e1 100644
  
      position.x = x + displayBounds.origin.x;
      position.y = y + displayBounds.origin.y;
-@@ -519,6 +681,12 @@ ScreenInit(int argc, char**argv)
+@@ -436,15 +598,23 @@ PtrAddEvent(int buttonMask, int x, int y, rfbClientPtr cl)
+ rfbBool keyboardInit()
+ {
+     size_t i, keyCodeCount=128;
+-    TISInputSourceRef currentKeyboard = TISCopyCurrentKeyboardInputSource();
++    /* The keyboard *layout* under the current input source: with an input method active (e.g. Chinese Pinyin)
++       TISCopyCurrentKeyboardInputSource() returns the input mode, which has no Unicode layout data. */
++    TISInputSourceRef currentKeyboard = TISCopyCurrentKeyboardLayoutInputSource();
+     const UCKeyboardLayout *keyboardLayout;
++    CFDataRef layoutData = currentKeyboard ? TISGetInputSourceProperty(currentKeyboard, kTISPropertyUnicodeKeyLayoutData) : NULL;
+ 
+-    if(!currentKeyboard) {
+-	fprintf(stderr, "Could not get current keyboard info\n");
++    if(!layoutData) {
++	if(currentKeyboard) CFRelease(currentKeyboard);
++	currentKeyboard = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
++	layoutData = currentKeyboard ? TISGetInputSourceProperty(currentKeyboard, kTISPropertyUnicodeKeyLayoutData) : NULL;
++    }
++    if(!layoutData) {
++	fprintf(stderr, "Could not get a keyboard layout with Unicode data\n");
+ 	return FALSE;
+     }
+ 
+-    keyboardLayout = (const UCKeyboardLayout *)CFDataGetBytePtr(TISGetInputSourceProperty(currentKeyboard, kTISPropertyUnicodeKeyLayoutData));
++    keyboardLayout = (const UCKeyboardLayout *)CFDataGetBytePtr(layoutData);
+ 
+     printf("Found keyboard layout '%s'\n", CFStringGetCStringPtr(TISGetInputSourceProperty(currentKeyboard, kTISPropertyInputSourceID), kCFStringEncodingUTF8));
+ 
+@@ -519,6 +689,12 @@ ScreenInit(int argc, char**argv)
        CGRect bounds = CGDisplayBounds(displays[i]);
        printf("Found %s display %d at (%d,%d) and a resolution of %dx%d\n", (CGDisplayIsMain(displays[i]) ? "primary" : "secondary"), i, (int)bounds.origin.x, (int)bounds.origin.y, (int)bounds.size.width, (int)bounds.size.height);
    }
@@ -220,7 +248,7 @@ index f178611..0e7f3e1 100644
    if(displayNumber < 0) {
        printf("Using primary display as a default\n");
        displayID = CGMainDisplayID();
-@@ -556,10 +724,22 @@ ScreenInit(int argc, char**argv)
+@@ -556,10 +732,22 @@ ScreenInit(int argc, char**argv)
    /* front buffer */
    rfbScreen->frameBuffer = frameBufferTwo;
  
@@ -245,7 +273,7 @@ index f178611..0e7f3e1 100644
    rfbScreen->kbdAddEvent = KbdAddEvent;
  
    ScreenCapturer *capturer = [[ScreenCapturer alloc] initWithDisplay: displayID
-@@ -574,12 +754,53 @@ ScreenInit(int argc, char**argv)
+@@ -574,12 +762,53 @@ ScreenInit(int argc, char**argv)
            if(!pixelBuffer)
                return;
  
@@ -304,7 +332,7 @@ index f178611..0e7f3e1 100644
            CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
  
            /* Lock out client reads. */
-@@ -603,7 +824,20 @@ ScreenInit(int argc, char**argv)
+@@ -603,7 +832,20 @@ ScreenInit(int argc, char**argv)
              ScreenCaptureKit does not have something like CGDisplayStreamUpdateGetRects(),
              so mark the whole framebuffer.
             */
@@ -326,7 +354,7 @@ index f178611..0e7f3e1 100644
  
            /* Swapping framebuffers finished, reenable client reads. */
            iterator=rfbGetClientIterator(rfbScreen);
-@@ -648,6 +882,12 @@ int main(int argc,char *argv[])
+@@ -648,6 +890,12 @@ int main(int argc,char *argv[])
    for(i=argc-1;i>0;i--)
      if(strcmp(argv[i],"-viewonly")==0) {
        viewOnly=TRUE;
@@ -339,7 +367,7 @@ index f178611..0e7f3e1 100644
      } else if(strcmp(argv[i],"-display")==0) {
  	displayNumber = atoi(argv[i+1]);
      } else if(strcmp(argv[i],"-h") == 0 || strcmp(argv[i],"--help") == 0)  {
-@@ -681,10 +921,8 @@ int main(int argc,char *argv[])
+@@ -681,10 +929,8 @@ int main(int argc,char *argv[])
    /*
       The VNC machinery is in the background now and framebuffer updating happens on another thread as well.
    */

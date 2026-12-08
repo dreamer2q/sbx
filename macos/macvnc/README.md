@@ -8,6 +8,8 @@
 - client-side cursor
 - `-vdsock PATH`: noVNC "resize=remote" → asks `sbx-vdisplay` to change the display size, then exits;
   launchd restarts it at the new size
+- keyboard init uses the current keyboard *layout* (falls back to an ASCII-capable one), so macVNC no longer
+  crashes at startup while an input method such as Chinese Pinyin is selected
 - `-vdgid GID`: every 3 s fit / confine windows of processes in that group to the display (Accessibility API),
   and bring them to the front on key / button input
 
