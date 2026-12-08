@@ -187,7 +187,11 @@ def nodes() -> list[dict]:
     r = router("nodes")
     if not r.get("ok"):
         raise SbxError("list nodes: " + str(r.get("error")))
-    return r["nodes"]
+    ns = r["nodes"]
+    names = [n["name"] for n in ns]
+    for n in ns:   # the router selects a group's node by name prefix: "X" would also match "X|直连"
+        n["ambiguous"] = any(o != n["name"] and o.startswith(n["name"]) for o in names)
+    return ns
 
 
 def save_mac_registry(items: list[dict]):
@@ -329,6 +333,89 @@ def mac_restart(name: str, unit="chrome"):
     return macd("/restart", {"name": name, "unit": unit})
 
 
+def _set_fields(name: str, mac: bool, **fields):
+    """Caller holds MUTATE. Update one registry entry (Linux or mac) and re-render the gateway."""
+    items = mac_registry() if mac else registry()
+    next(x for x in items if x["name"] == name).update(fields)
+    (save_mac_registry if mac else save_registry)(items)
+
+
+def change_node(name: str, spec: str, log, allow_shared=False) -> dict:
+    """Move a sandbox (Linux or mac) to another private exit node. Rolls back to the old node if the new
+    exit does not come up or its IP is already some other sandbox's. Restarts the browser afterwards so no
+    connection keeps using the old exit; the timezone follows the new exit IP."""
+    with MUTATE:
+        m = next((x for x in mac_registry() if x["name"] == name), None)
+        sb = m or next((x for x in registry() if x["name"] == name), None)
+        if not sb:
+            raise SbxError("unknown sandbox")
+        mac, old, old_tz = bool(m), sb["node"], sb.get("tz")
+        if spec == old:
+            raise SbxError(f"{name} 已经在用 {old}")
+        node = pick_node(spec, allow_shared)
+        log(f"{name}：{old} → {node['name']}（{node['delay'] or '–'} ms）")
+
+        def rollback(msg):
+            log(f"失败：{msg}；改回 {old}")
+            _set_fields(name, mac, node=old)
+            rb = clash_sync(registry())
+            log("已改回原节点" if rb.get("ok") else f"Clash 回滚失败，请在面板执行同步：{rb.get('error')}")
+            raise SbxError(msg)
+
+        _set_fields(name, mac, node=node["name"])
+        log("Clash：同步分组")
+        r = clash_sync(registry())
+        if not r.get("ok"):
+            rollback("Clash 同步失败：" + str(r.get("error")))
+        log("探测新出口")
+        try:
+            info = mac_probe_exit(sb) if mac else probe_gw_exit(f"{name}-gw")
+        except Exception as e:  # noqa: BLE001
+            rollback(str(e))
+        ip = info.get("ip")
+        dup = {x.get("expected_ip"): x["name"] for x in registry() + mac_registry() if x["name"] != name}
+        if ip in dup:
+            rollback(f"出口 IP {ip} 与 {dup[ip]} 相同")
+        tz = info.get("timezone") or old_tz or "UTC"
+        _set_fields(name, mac, expected_ip=ip, tz=tz)
+        log(f"出口 {ip} {info.get('city')} {info.get('country')} {info.get('org')}，时区 {tz}"
+            + ("" if tz == old_tz else f"（原 {old_tz}）"))
+        if mac:
+            m = next(x for x in mac_registry() if x["name"] == name)
+
+    log("重启浏览器，断开走旧出口的连接" + ("并应用新时区" if tz != old_tz else ""))
+    if mac:
+        if tz != old_tz:
+            macd("/apply", _mac_apply_args(m, chrome=True))
+        else:
+            mac_restart(name)
+    else:
+        d = ROOT / name
+        if tz != old_tz:
+            comp = d / "compose.yaml"
+            comp.write_text(re.sub(r"(?m)^(\s*TZ: ).*$", lambda g: g.group(1) + tz, comp.read_text()))
+            # gw first: the browser joins gw's network namespace when it is created, a later gw restart strands it
+            container(f"{name}-gw").restart(timeout=10)
+            sh("docker", "compose", "up", "-d", "--force-recreate", "browser", cwd=d)
+        else:
+            restart(name)
+        entry = next(x for x in registry() if x["name"] == name)
+        for _ in range(15):   # browser container needs a moment before exec/network work
+            if cstate(f"{name}-browser") == "running" and exit_ip(entry).get("ok"):
+                break
+            time.sleep(3)
+        log("泄露检测（约 30 秒）")
+        chk = leak_check(entry)
+        for k, v in chk.items():
+            if isinstance(v, dict) and "pass" in v:
+                det = v["detail"]
+                log(f"  {'✓' if v['pass'] else '✗'} {k}：{det.get('ip') if isinstance(det, dict) else det}")
+        if not chk.get("all_pass"):
+            raise SbxError("已切换，但泄露检测未通过，请检查")
+    log("完成")
+    return {"name": name, "node": node["name"], "ip": ip, "tz": tz, "old_node": old}
+
+
 def clash_sync(items: list[dict], apply=True) -> dict:
     # macOS sandboxes (mac/sandboxes.json) get their private exit groups from the same sync
     names = {x["name"] for x in items}
@@ -341,6 +428,8 @@ def node_usable(n: dict) -> str | None:
     """None if this node may become a NEW sandbox's private exit, else the reason."""
     if "直连" in n["name"]:
         return "直连节点"
+    if n.get("ambiguous"):
+        return "名字是其他节点的前缀，分组无法唯一匹配"
     sb = [g for g in n["used_by"] if g.startswith("沙盒-")]
     if sb:
         return f"已被 {sb[0]} 使用"

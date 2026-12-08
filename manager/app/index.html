@@ -13,7 +13,7 @@
   * { box-sizing:border-box }
   html, body { height:100% }
   body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; background:var(--bg); color:var(--fg);
-         display:flex; flex-direction:column; overflow:hidden }
+         display:flex; flex-direction:row; overflow:hidden }
   header { display:flex; align-items:stretch; gap:4px; padding:0 12px; border-bottom:1px solid var(--line); background:var(--card); flex:none }
   header h1 { font-size:15px; margin:0 12px 0 4px; align-self:center; white-space:nowrap }
   #tabs { display:flex; gap:2px; overflow-x:auto; flex:1 }
@@ -25,7 +25,33 @@
   .tab .live { font-size:10px; color:var(--down) }
   .hr { display:flex; align-items:center; gap:10px; font-size:12px; color:var(--mute); white-space:nowrap }
   .hr select { font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:4px }
-  #panes { flex:1; min-height:0; position:relative }
+  #side { width:212px; flex:none; display:flex; flex-direction:column; background:var(--card); border-right:1px solid var(--line); font-size:13px; transition:width .15s }
+  #side .hd { display:flex; align-items:center; gap:6px; padding:10px 10px 8px 14px }
+  #side .hd b { flex:1; font-size:14px; white-space:nowrap; overflow:hidden }
+  #side .hd button { padding:2px 7px; font-size:12px }
+  #nav { flex:1; overflow-y:auto; padding:2px 6px }
+  .it { display:flex; align-items:center; gap:8px; padding:6px 8px; border-radius:6px; cursor:pointer; color:var(--mute); white-space:nowrap; overflow:hidden }
+  .it:hover { background:var(--bg); color:var(--fg) }
+  .it.on { background:var(--bg); color:var(--fg); font-weight:600 }
+  .it .nm { flex:1; overflow:hidden; text-overflow:ellipsis }
+  .it .live { font-size:10px; color:var(--down); font-weight:400 }
+  .ctl { margin:2px 0 8px 10px; padding:6px 0 6px 10px; border-left:2px solid var(--line); font-size:12px }
+  .ctl .stats { display:flex; flex-direction:column; gap:1px; white-space:nowrap }
+  .ctl .stats > span { display:flex; justify-content:space-between; gap:8px }
+  .ctl .btns { display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-top:8px }
+  .ctl .btns > * { text-align:center; padding:3px 4px; font-size:12px }
+  .ctl .note { color:var(--mute); margin-bottom:4px; white-space:normal }
+  .alert { color:var(--bad); border:1px solid var(--bad); border-radius:6px; padding:5px 8px; margin:8px 0; font-size:12px; white-space:normal }
+  #side .ft { border-top:1px solid var(--line); padding:8px 12px; font-size:11px; color:var(--mute); display:flex; flex-direction:column; gap:6px }
+  #side .ft select { font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:4px }
+  #side .newb { margin:6px 10px 8px }
+  body.mini #side { width:46px }
+  body.mini #side .hd { padding:10px 6px 8px; justify-content:center }
+  body.mini #side .hd b, body.mini .it .nm, body.mini .it .live, body.mini .ctl, body.mini #side .ft, body.mini #side .newb { display:none }
+  body.mini .it { flex-direction:column; justify-content:center; gap:3px; padding:7px 0 }
+  body.mini .it .ab { display:inline }
+  .it .ab { display:none; font-size:10px }
+  #panes { flex:1; min-width:0; position:relative }
   .pane { position:absolute; inset:0; display:none }
   .pane.on { display:flex; flex-direction:column }
   #ov { overflow:auto }
@@ -46,8 +72,6 @@
   td.h { max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
   svg { width:100%; height:60px; display:block } .legend { font-size:12px }
   .check { font-size:12px; margin-top:8px; white-space:pre-wrap }
-  .bar { display:flex; align-items:center; gap:10px; padding:5px 12px; border-bottom:1px solid var(--line); background:var(--card); font-size:12px; flex:none }
-  .bar .sp { flex:1 }
   .stats { display:flex; gap:14px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden }
   .stats b { font-weight:500; color:var(--fg) } .stats .k2 { color:var(--mute) }
   #maint { padding:14px 24px 0; display:flex; gap:10px; flex-wrap:wrap; font-size:12px }
@@ -71,10 +95,11 @@
 </style>
 </head>
 <body>
-<header>
-  <h1>浏览器沙盒</h1>
-  <nav id="tabs"></nav>
-  <div class="hr">
+<aside id="side">
+  <div class="hd"><b>浏览器沙盒</b><button id="mini" title="收起/展开侧栏（[ 键）">«</button></div>
+  <button class="primary newb" onclick="openNew()">＋ 新建沙盒</button>
+  <nav id="nav"></nav>
+  <div class="ft">
     <label>后台桌面闲置
       <select id="idle">
         <option value="10">10 分钟</option><option value="30">30 分钟</option>
@@ -82,8 +107,8 @@
       </select> 后断开</label>
     <span id="at"></span>
   </div>
-</header>
-<div id="panes"><section class="pane" id="ov"><div id="tools"><button class="primary" onclick="openNew()">＋ 新建沙盒</button><span id="jobs" class="mute"></span></div><div id="maint"></div><main id="list"></main></section></div>
+</aside>
+<div id="panes"><section class="pane" id="ov"><div id="tools"><span id="jobs" class="mute"></span></div><div id="maint"></div><main id="list"></main></section></div>
 <dialog id="dlg"></dialog>
 <script>
 const fmtB = b => { if (b == null) return "–"; const u=["B","KB","MB","GB","TB"]; let i=0; while (b>=1024 && i<u.length-1) { b/=1024; i++ } return (i?b.toFixed(1):Math.round(b))+" "+u[i] };
@@ -110,7 +135,8 @@ function spark(h) {
 }
 const isMac = s => s.kind === "mac";
 const isRun = s => isMac(s) ? s.desk?.status === "running" : (s.gw?.status === "running" && s.browser?.status === "running");
-const health = s => !isRun(s) ? "bad" : (s.exit && !s.exit.ok ? "bad" : "ok");
+const health = s => !isRun(s) || s.alerts?.length ? "bad" : (s.exit && !s.exit.ok ? "bad" : "ok");
+const alertBox = s => s.alerts?.length ? `<div class="alert">⚠ ${s.alerts.map(esc).join("<br>⚠ ")}</div>` : "";
 
 function macCard(s) {
   const run = isRun(s), ex = s.exit || {}, t = s.traffic;
@@ -129,7 +155,7 @@ function macCard(s) {
     </div>
     ${spark(s.history)}
     <table><tr class="mute"><td>当前连接的目标</td><td class="n">连接</td><td class="n">↓</td><td class="n">↑</td></tr>${hosts || `<tr><td class="mute" colspan="4">暂无连接</td></tr>`}</table>
-    ${macUnits(s)}
+    ${alertBox(s)}${macUnits(s)}
     <div class="mute" style="margin-top:6px">CDP：${s.cdp ? `<b>已开启</b> · <code>${esc(location.origin)}/api/cdp/${esc(s.name)}</code>
       <span title="局域网程序用 http://<manager>:13000/api/cdp/${esc(s.name)} + Authorization: Bearer <API token>；Playwright: chromium.connectOverCDP(url, {headers})">（需 API token）</span>`
       : "已关闭"}</div>
@@ -137,6 +163,7 @@ function macCard(s) {
       <button onclick="macCheck('${s.name}')">出口检测</button>
       <button onclick="macAct('${s.name}','restart','重启 Chrome？标签页会自动恢复。')">重启 Chrome</button>
       <button onclick="macAct('${s.name}','restart-vnc')">重启画面服务</button>
+      <button onclick="openExit('${s.name}')">更换出口</button>
       <button onclick="macCdp('${s.name}', ${!s.cdp})">${s.cdp ? "关闭 CDP" : "开启 CDP"}</button>
       <button class="danger" onclick="openDestroy('${s.name}')">销毁</button></div>
     ${checks[s.name] ? `<div class="check">${checks[s.name]}</div>` : ""}
@@ -203,6 +230,7 @@ function card(s) {
       ${run ? `<button onclick="act('${s.name}','stop')">停止</button>` : `<button onclick="act('${s.name}','start')">启动</button>`}
       <button onclick="openCookies('${s.name}')">Cookie</button>
       <button onclick="openTtl('${s.name}')">有效期</button>
+      <button onclick="openExit('${s.name}')">更换出口</button>
       <button class="danger" onclick="openDestroy('${s.name}')">销毁</button>
     </div>
     ${ck ? `<div class="check">${ck}</div>` : ""}
@@ -228,21 +256,13 @@ function ensurePane(s) {
   if (desk[s.name]) return desk[s.name];
   const pane = document.createElement("section");
   pane.className = "pane";
-  pane.innerHTML = `<div class="bar">
-      <span class="dot"></span><b>${esc(s.name)}</b><span class="mute info"></span><span class="stats"></span><span class="sp"></span>
-      <button class="small" data-a="fs" title="全屏后 ⌘W 等多数快捷键会交给沙盒">全屏</button>
-      <button class="small" data-a="re">重新连接</button>
-      <button class="small" data-a="off">断开</button>
-      <a class="btn small" href="${esc(s.url)}" target="_blank" rel="noopener">新窗口</a>
-    </div><div class="stage"></div>`;
+  pane.innerHTML = `<div class="stage"></div>`;
   $("panes").appendChild(pane);
   const d = desk[s.name] = {pane, stage: pane.querySelector(".stage"), iframe: null, lastSeen: 0, url: s.url, note: ""};
-  pane.querySelector('[data-a="fs"]').onclick = () => fullscreen(s.name);
-  pane.querySelector('[data-a="re"]').onclick = () => { disconnect(s.name); connect(s.name); };
-  pane.querySelector('[data-a="off"]').onclick = () => disconnect(s.name, "已手动断开");
   idleView(d, "");
   return d;
 }
+function reconnect(name) { disconnect(name); connect(name); }
 
 function idleView(d, why) {
   d.stage.innerHTML = `<div class="idle"><div>${why ? esc(why) : "未连接"}</div>
@@ -294,17 +314,23 @@ function show(name) {
 
 function renderTabs() {
   if (!last) return;
-  const tabs = [`<div class="tab ${active ? "" : "on"}" onclick="show('')">总览</div>`].concat(
-    last.sandboxes.map(s => `<div class="tab ${active === s.name ? "on" : ""}" onclick="show('${s.name}')" title="${esc(s.note)}">
-      <span class="dot ${health(s)}"></span>${esc(s.name)}${desk[s.name]?.iframe ? '<span class="live">●连接中</span>' : ""}</div>`));
-  $("tabs").innerHTML = tabs.join("");
+  const item = (name, label, dot, extra = "") => `<div class="it ${active === name ? "on" : ""}" onclick="show('${name}')" title="${esc(label)}">
+      ${dot}<span class="ab">${esc(label.slice(0, 3))}</span><span class="nm">${esc(label)}</span>${extra}</div>`;
+  const rows = [item("", "总览", `<span class="dot" style="background:none;border:1px solid var(--mute)"></span>`)];
   for (const s of last.sandboxes) {
-    const d = desk[s.name]; if (!d) continue;
-    d.pane.querySelector(".bar .dot").className = "dot " + health(s);
-    const ex = s.exit || {};
-    d.pane.querySelector(".info").textContent = (s.note || "") + (isRun(s) ? "" : (isMac(s) ? " · 桌面离线" : " · 容器未运行"));
-    d.pane.querySelector(".stats").innerHTML = barStats(s);
+    const d = desk[s.name];
+    rows.push(item(s.name, s.name, `<span class="dot ${health(s)}"></span>`, d?.iframe ? '<span class="live">●连接中</span>' : ""));
+    if (active === s.name) rows.push(`<div class="ctl">
+      ${s.note || !isRun(s) ? `<div class="note">${esc(s.note || "")}${isRun(s) ? "" : (isMac(s) ? " · 桌面离线" : " · 容器未运行")}</div>` : ""}
+      ${alertBox(s)}<div class="stats">${barStats(s)}</div>
+      <div class="btns">
+        <button title="全屏后 ⌘W 等多数快捷键会交给沙盒" onclick="fullscreen('${s.name}')">全屏</button>
+        <button onclick="reconnect('${s.name}')">重新连接</button>
+        <button onclick="disconnect('${s.name}','已手动断开')">断开</button>
+        <a class="btn" href="${esc(s.url)}" target="_blank" rel="noopener">新窗口</a>
+      </div></div>`);
   }
+  $("nav").innerHTML = rows.join("");
 }
 
 function barStats(s) {
@@ -355,7 +381,7 @@ async function load() {
     last.sandboxes.forEach(ensurePane);
     for (const n of Object.keys(desk)) if (!names.has(n)) { disconnect(n); desk[n].pane.remove(); delete desk[n]; if (active === n) show(""); }
     renderList(); renderTabs(); renderMaint(); setTitle();
-    $("jobs").textContent = (last.jobs || []).map(j => `进行中：${{create: "创建", "create-mac": "创建 Mac 沙盒", destroy: "销毁", expire: "到期销毁", "cookie-import": "导入 Cookie", sync: "同步"}[j.kind] || j.kind} ${j.target}`).join(" · ");
+    $("jobs").textContent = (last.jobs || []).map(j => `进行中：${{create: "创建", "create-mac": "创建 Mac 沙盒", destroy: "销毁", expire: "到期销毁", "cookie-import": "导入 Cookie", node: "更换出口", sync: "同步"}[j.kind] || j.kind} ${j.target}`).join(" · ");
     $("at").textContent = "更新于 " + new Date(last.at * 1000).toLocaleTimeString();
   } catch (e) { $("at").textContent = "无法获取状态：" + e; }
 }
@@ -411,14 +437,7 @@ async function openNew() {
     dlg.querySelectorAll(".mx").forEach(e => e.style.display = mac ? "" : "none");
     dlg.querySelectorAll(".lx").forEach(e => e.style.display = mac ? "none" : ""); };
   $("n_kind").onchange = kindView; kindView();
-  try {
-    const ns = (await api("GET", "api/nodes")).filter(n => !/^(PASS|REJECT|DIRECT|COMPATIBLE)/i.test(n.name));
-    const ok = ns.filter(n => n.usable).sort((a, b) => (a.delay || 9e9) - (b.delay || 9e9));
-    const no = ns.filter(n => !n.usable);
-    $("n_node").innerHTML = `<option value="auto:美国">自动：美国最快的空闲节点</option><option value="auto">自动：任意地区最快的空闲节点</option>` +
-      `<optgroup label="空闲节点">${ok.map(n => `<option value="${esc(n.name)}">${esc(n.name)} · ${n.delay ? n.delay + " ms" : "无延迟数据"}</option>`).join("")}</optgroup>` +
-      `<optgroup label="不可用">${no.map(n => `<option disabled>${esc(n.name)} · ${esc(n.why)}</option>`).join("")}</optgroup>`;
-  } catch (e) { $("n_node").innerHTML = `<option value="auto:美国">自动：美国（节点列表加载失败：${esc(e.message)}）</option>` }
+  nodeOptions($("n_node"));
   $("n_go").onclick = async () => {
     const f = $("n_ck").files[0];
     const [rw, rh] = $("n_res").value.split("x").map(Number);
@@ -432,6 +451,40 @@ async function openNew() {
     try { const {job} = await api("POST", "api/sandboxes", spec);
       follow(job, lg, j => { $("n_go").disabled = false; if (j.state === "ok") { dlg.close(); setTimeout(() => show(j.result.name), 600) } });
     } catch (e) { lg.textContent = "❌ " + e.message; $("n_go").disabled = false }
+  };
+}
+
+async function nodeOptions(sel, current) {
+  try {
+    const ns = (await api("GET", "api/nodes")).filter(n => !/^(PASS|REJECT|DIRECT|COMPATIBLE)/i.test(n.name));
+    const ok = ns.filter(n => n.usable).sort((a, b) => (a.delay || 9e9) - (b.delay || 9e9));
+    const no = ns.filter(n => !n.usable && n.name !== current);
+    sel.innerHTML = (current ? `<option value="" disabled selected>当前：${esc(current)}</option>` : "") +
+      `<option value="auto:美国">自动：美国最快的空闲节点</option><option value="auto">自动：任意地区最快的空闲节点</option>` +
+      `<optgroup label="空闲节点">${ok.map(n => `<option value="${esc(n.name)}">${esc(n.name)} · ${n.delay ? n.delay + " ms" : "无延迟数据"}</option>`).join("")}</optgroup>` +
+      `<optgroup label="不可用">${no.map(n => `<option disabled>${esc(n.name)} · ${esc(n.why)}</option>`).join("")}</optgroup>`;
+  } catch (e) { sel.innerHTML = `<option value="auto:美国">自动：美国（节点列表加载失败：${esc(e.message)}）</option>` }
+}
+
+function openExit(name) {
+  const s = last.sandboxes.find(x => x.name === name) || {};
+  const cur = s.kind === "mac" ? s.node : s.pinned_node;
+  dlg.innerHTML = `<h3>更换 ${esc(name)} 的出口</h3>
+  <div>当前节点 ${esc(cur || "–")} · 出口 ${esc(s.expected_ip || "–")} · 时区 ${esc(s.tz || "–")}</div>
+  <div class="f" style="margin-top:12px"><label>新节点</label><select id="x_node"><option>加载中…</option></select></div>
+  <div class="hint">会切换这个沙盒专用的 Clash 分组，确认新出口能通、IP 不和其他沙盒重复后，重启浏览器（标签页自动恢复，桌面会断开重连）。
+    时区跟随新出口 IP 自动调整。新出口不通时自动改回原节点。<br>
+    已登录的网站（尤其 Google）会看到 IP 变化，可能要求重新验证。</div>
+  <div class="joblog" id="x_log" hidden></div>
+  <div class="acts"><button onclick="dlg.close()">关闭</button><button class="primary" id="x_go">切换</button></div>`;
+  dlg.showModal();
+  nodeOptions($("x_node"), cur);
+  $("x_go").onclick = async () => {
+    const node = $("x_node").value; if (!node) { $("x_node").focus(); return }
+    $("x_go").disabled = true; const lg = $("x_log"); lg.hidden = false; lg.textContent = "提交中…";
+    try { const {job} = await api("POST", `api/sbx/${name}/node`, {node});
+      follow(job, lg, () => { $("x_go").disabled = false });
+    } catch (e) { lg.textContent = "❌ " + e.message; $("x_go").disabled = false }
   };
 }
 
@@ -524,6 +577,11 @@ document.addEventListener("visibilitychange", () => { if (active && desk[active]
 // guard against an accidental ⌘W closing every desktop
 window.addEventListener("beforeunload", e => { if (Object.values(desk).some(d => d.iframe)) { e.preventDefault(); e.returnValue = ""; } });
 window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+
+const setMini = on => { document.body.classList.toggle("mini", on); $("mini").textContent = on ? "»" : "«"; localStorage.setItem("sbx.mini", on ? "1" : "") };
+setMini(!!localStorage.getItem("sbx.mini"));
+$("mini").onclick = () => setMini(!document.body.classList.contains("mini"));
+document.addEventListener("keydown", e => { if (e.key === "[" && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName) && !document.activeElement?.closest?.("dialog")) setMini(!document.body.classList.contains("mini")) });
 
 load().then(() => show(location.hash.slice(1)));
 setInterval(load, 5000);

@@ -81,7 +81,8 @@ def start_job(kind: str, target: str, fn, actor="system") -> str:
             job["state"], job["error"] = "failed", repr(e)
         job["ended"] = int(time.time())
         audit(actor, f"{kind} {target} {job['state']} job={jid}")
-        STATE.pop(target, None)
+        STATE.pop(target, None)   # fresh exit / traffic numbers on the next poll
+        STATE.pop("mac:" + target, None)
 
     threading.Thread(target=run, daemon=True).start()
     return jid
@@ -222,6 +223,33 @@ def mac_exit(m: dict) -> dict:
             "country": d.get("country"), "org": d.get("org")}
 
 
+CRASH_WINDOW, CRASH_LAUNCHES = 180, 4   # >= 4 launches within 3 min = crash loop
+UNIT_NAMES = {"proxy": "代理", "display": "虚拟屏", "vnc": "画面服务(VNC)", "novnc": "noVNC", "chrome": "Chrome"}
+
+
+def crash_alerts(st: dict, units: dict, now: float) -> list[str]:
+    """Flag launchd units that keep restarting. macVNC also exits on purpose after a remote resize, so a single
+    relaunch is normal; only a burst counts. Logged once per episode to the audit log."""
+    hist = st.setdefault("_runs", {})
+    out = []
+    for k, u in units.items():
+        if u.get("runs") is None:
+            continue
+        h = hist.setdefault(k, deque(maxlen=60))
+        h.append((now, u["runs"]))
+        while h and now - h[0][0] > CRASH_WINDOW:
+            h.popleft()
+        n = h[-1][1] - h[0][1]
+        if n >= CRASH_LAUNCHES:
+            out.append(f"{UNIT_NAMES.get(k, k)} 在 {round((now - h[0][0]) / 60) or 1} 分钟内重启了 {n} 次"
+                       f"（最近退出：{u.get('last_exit') or '?'}），疑似反复崩溃")
+    was = st.get("_alerting", False)
+    st["_alerting"] = bool(out)
+    if out and not was:
+        audit("monitor", "ALERT " + "; ".join(out))
+    return out
+
+
 def mac_up(port: int) -> dict:
     try:
         r = httpx.get(f"http://host.docker.internal:{port}/vnc.html", timeout=4)
@@ -240,7 +268,9 @@ async def mac_poll(tick: int):
         n = "mac:" + m["name"]
         st = STATE.setdefault(n, {"history": deque(maxlen=120), "_prev": None})
         st["desk"] = await asyncio.to_thread(mac_up, m["ws_port"])
-        st["units"] = None if units is None else {k: v.get("state") for k, v in units.get(m["name"], {}).items()}
+        raw = None if units is None else units.get(m["name"], {})
+        st["units"] = None if raw is None else {k: v.get("state") for k, v in raw.items()}
+        st["alerts"] = [] if raw is None else crash_alerts(st, raw, time.time())
         conns = await asyncio.to_thread(mac_conns, m)
         now = time.time()
         if conns is not None:
@@ -291,7 +321,7 @@ async def status(request: Request):
         n = m["name"]
         out.append({"name": n, "kind": "mac", "note": m.get("note"), "tz": m.get("tz"), "expected_ip": m.get("expected_ip"),
                     "url": f"/{n}/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=300&resize=remote&show_dot=1&path={n}/websockify",
-                    **{k: st.get(k) for k in ("desk", "traffic", "exit", "units")},
+                    **{k: st.get(k) for k in ("desk", "traffic", "exit", "units", "alerts")},
                     **{k: m.get(k) for k in ("slot", "node", "cdp", "cdp_port", "width", "height", "created_at")},
                     "cdp_path": f"/api/cdp/{n}" if m.get("cdp", True) else None,
                     "history": list(st.get("history", []))})
@@ -457,6 +487,19 @@ async def set_cdp(request: Request, name: str, body: dict = Body(...)):
         raise HTTPException(500, str(e))
     audit(actor, f"cdp {name} {'on' if on else 'off'}")
     return {"ok": True, "cdp": on}
+
+
+@app.post("/api/sbx/{name}/node")
+async def set_node(request: Request, name: str, body: dict = Body(...)):
+    """Switch the sandbox's private exit node (body: node = exact name | partial | 'auto[:keyword]')."""
+    actor = who(request)
+    if not _mac(name):
+        _sb(name)
+    spec = str(body.get("node") or "").strip()
+    if not spec:
+        raise HTTPException(400, "node required")
+    jid = start_job("node", name, lambda log: core.change_node(name, spec, log, bool(body.get("allow_shared"))), actor)
+    return {"job": jid}
 
 
 @app.post("/api/sbx/{name}/{action}")

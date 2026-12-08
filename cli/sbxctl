@@ -7,6 +7,7 @@
                [--cookies FILE] [--allow-shared]
   sbxctl rm NAME --yes [--no-archive] [--export]
   sbxctl ttl NAME MIN [--extend] | ttl NAME off
+  sbxctl exit NAME NODE|auto[:KW] [--allow-shared]   switch the exit node (Linux or mac; restarts the browser)
   sbxctl cookies export NAME [--format json|playwright|netscape|header] [--domain D] [-o FILE]
   sbxctl cookies import NAME FILE [--replace-domains]
   sbxctl check|restart|stop|start NAME
@@ -73,6 +74,8 @@ def cmd_ls(_):
         print(f"{'●' if run else '○'} {s['name']:<9} {node:<18} {ex.get('ip') or '-':<16}"
               f"{'ok ' if ex.get('ok') else 'BAD'} {s.get('tz') or '':<20}"
               f"{('⏱ ' + left(s['expires_at'])) if s.get('expires_at') else '':<10} {s.get('note') or ''}")
+        for al in s.get("alerts") or []:
+            print(f"    ⚠ {al}")
     for j in st.get("jobs", []):
         print(f"  running job {j['id']}: {j['kind']} {j['target']}")
 
@@ -136,6 +139,11 @@ def cmd_cookies(a):
         print("✓", follow(r["job"]))
 
 
+def cmd_exit(a):
+    r = follow(call("POST", f"/api/sbx/{a.name}/node", {"node": a.node, "allow_shared": a.allow_shared})["job"])
+    print(f"✓ {r['name']}: {r['old_node']} → {r['node']}  exit {r['ip']} ({r['tz']})")
+
+
 def cmd_action(a):
     r = call("POST", f"/api/sbx/{a.name}/{a.action}", timeout=300)
     print(json.dumps(r, ensure_ascii=False, indent=1))
@@ -167,6 +175,8 @@ def main():
     n.add_argument("-o", "--output"); n.add_argument("--replace-domains", action="store_true"); n.set_defaults(f=cmd_cookies)
     for act in ("check", "restart", "stop", "start"):
         n = s.add_parser(act); n.add_argument("name"); n.set_defaults(f=cmd_action, action=act)
+    n = s.add_parser("exit", help="switch the exit node"); n.add_argument("name"); n.add_argument("node")
+    n.add_argument("--allow-shared", action="store_true"); n.set_defaults(f=cmd_exit)
     s.add_parser("sync").set_defaults(f=cmd_sync)
     a = p.parse_args()
     a.f(a)

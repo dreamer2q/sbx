@@ -96,8 +96,9 @@ def unit_state(domain, label):
     pid = re.search(r"^\s*pid = (\d+)", r.stdout, re.M)
     st = re.search(r"^\s*state = (\S+)", r.stdout, re.M)
     ex = re.search(r"last exit code = (.+)", r.stdout)
+    runs = re.search(r"^\s*runs = (\d+)", r.stdout, re.M)   # launches since load: the manager watches its growth
     return {"loaded": True, "state": st.group(1) if st else None, "pid": int(pid.group(1)) if pid else None,
-            "last_exit": ex.group(1).strip() if ex else None}
+            "last_exit": ex.group(1).strip() if ex else None, "runs": int(runs.group(1)) if runs else None}
 
 
 def install_unit(domain, label, path, plist, owner_user):
