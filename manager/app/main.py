@@ -107,7 +107,10 @@ def cstats(cname: str) -> dict | None:
     c = core.container(cname)
     if c is None or c.status != "running":
         return None
-    s = c.stats(stream=False)
+    try:
+        s = c.stats(stream=False)   # raises if the container goes away mid-call (e.g. being destroyed)
+    except Exception:  # noqa: BLE001
+        return None
     try:
         cpu_d = s["cpu_stats"]["cpu_usage"]["total_usage"] - s["precpu_stats"]["cpu_usage"]["total_usage"]
         sys_d = s["cpu_stats"]["system_cpu_usage"] - s["precpu_stats"]["system_cpu_usage"]
@@ -164,44 +167,52 @@ def summarize(conns: dict, prev: dict | None, now: float) -> dict:
 
 
 async def poll_loop():
+    """Never let one bad poll end monitoring: an exception here used to kill the task, freezing every card."""
     tick = 0
     while True:
         t0 = time.time()
-        for sb in registry():
-            n = sb["name"]
-            st = STATE.setdefault(n, {"history": deque(maxlen=120), "_prev": None})
-            st["gw"] = await asyncio.to_thread(cinfo, f"{n}-gw")
-            st["browser"] = await asyncio.to_thread(cinfo, f"{n}-browser")
-            conns = await asyncio.to_thread(singbox_conns, sb)
-            now = time.time()
-            if conns is not None:
-                s = summarize(conns, st["_prev"], now)
-                st["_prev"] = {"t": now, "down": s["down_total"], "up": s["up_total"]}
-                st["traffic"] = s
-                st["history"].append([int(now), round(s["rate_down"]), round(s["rate_up"])])
-            else:
-                st["traffic"] = None
-                st["_prev"] = None
-            if tick % 3 == 0:
-                st["res_browser"] = await asyncio.to_thread(cstats, f"{n}-browser")
-                st["res_gw"] = await asyncio.to_thread(cstats, f"{n}-gw")
-            if tick % 12 == 0:
-                st["node"] = await clash_node(sb)
-            if tick % 60 == 0 or "exit" not in st:
-                st["exit"] = await asyncio.to_thread(core.exit_ip, sb)
-                st["exit"]["at"] = int(time.time())
-            exp = sb.get("expires_at")
-            if exp and time.time() >= exp and n not in EXPIRING:
-                EXPIRING.add(n)
-                start_job("expire", n, lambda log, n=n, e=bool(sb.get("export_on_expire")):
-                          core.destroy(n, log, archive=False, export=e))
-        await mac_poll(tick)
-        for n in list(STATE):
-            if n not in {x["name"] for x in registry()} | {"mac:" + m["name"] for m in core.mac_registry()}:
-                STATE.pop(n, None)
-                EXPIRING.discard(n)
+        try:
+            await poll_once(tick)
+        except Exception as e:  # noqa: BLE001
+            print(f"poll error (tick {tick}): {e!r}", flush=True)
         tick += 1
         await asyncio.sleep(max(1.0, 5 - (time.time() - t0)))
+
+
+async def poll_once(tick: int):
+    for sb in registry():
+        n = sb["name"]
+        st = STATE.setdefault(n, {"history": deque(maxlen=120), "_prev": None})
+        st["gw"] = await asyncio.to_thread(cinfo, f"{n}-gw")
+        st["browser"] = await asyncio.to_thread(cinfo, f"{n}-browser")
+        conns = await asyncio.to_thread(singbox_conns, sb)
+        now = time.time()
+        if conns is not None:
+            s = summarize(conns, st["_prev"], now)
+            st["_prev"] = {"t": now, "down": s["down_total"], "up": s["up_total"]}
+            st["traffic"] = s
+            st["history"].append([int(now), round(s["rate_down"]), round(s["rate_up"])])
+        else:
+            st["traffic"] = None
+            st["_prev"] = None
+        if tick % 3 == 0:
+            st["res_browser"] = await asyncio.to_thread(cstats, f"{n}-browser")
+            st["res_gw"] = await asyncio.to_thread(cstats, f"{n}-gw")
+        if tick % 12 == 0:
+            st["node"] = await clash_node(sb)
+        if tick % 60 == 0 or "exit" not in st:
+            st["exit"] = await asyncio.to_thread(core.exit_ip, sb)
+            st["exit"]["at"] = int(time.time())
+        exp = sb.get("expires_at")
+        if exp and time.time() >= exp and n not in EXPIRING:
+            EXPIRING.add(n)
+            start_job("expire", n, lambda log, n=n, e=bool(sb.get("export_on_expire")):
+                      core.destroy(n, log, archive=False, export=e))
+    await mac_poll(tick)
+    for n in list(STATE):
+        if n not in {x["name"] for x in registry()} | {"mac:" + m["name"] for m in core.mac_registry()}:
+            STATE.pop(n, None)
+            EXPIRING.discard(n)
 
 
 def mac_conns(m: dict) -> dict | None:
